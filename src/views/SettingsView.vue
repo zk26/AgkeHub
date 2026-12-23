@@ -1,0 +1,438 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  databaseBackup,
+  dataDirOpen,
+  dataDirPath,
+  platformCredentialDelete,
+  platformCredentialSet,
+  settingsGetAll,
+  settingsSet,
+} from "../api";
+import type { SettingsOverview } from "../api/types";
+import { appConfirm, pushToast, showError } from "../stores/ui";
+import { useTheme, THEMES } from "../stores/theme";
+
+const overview = ref<SettingsOverview | null>(null);
+const loading = ref(true);
+const saving = ref(false);
+const { theme, apply: applyTheme } = useTheme();
+
+// 凭证输入
+const credForm = ref({ platform_id: "", name: "", value: "" });
+
+const CRED_FIELDS: Record<string, { name: string; label: string }> = {
+  trae_enterprise: { name: "app_secret", label: "TRAE 企业版 app_secret" },
+};
+
+async function load() {
+  loading.value = true;
+  try {
+    overview.value = await settingsGetAll();
+    try {
+      dataDir.value = await dataDirPath();
+    } catch {
+      dataDir.value = "";
+    }
+  } catch (err) {
+    showError(err, "加载设置失败");
+  } finally {
+    loading.value = false;
+  }
+}
+onMounted(load);
+
+function settingValue(key: string): string {
+  const found = overview.value?.settings.find(([k]) => k === key);
+  return found?.[1] ?? "";
+}
+
+function defaultFor(key: string): string {
+  const map: Record<string, string> = {
+    "app.max_concurrency": "3",
+    "app.timeout_seconds": "30",
+    "app.retry_max_attempts": "3",
+    "app.keep_history_on_delete": "true",
+  };
+  return map[key] ?? "";
+}
+
+async function saveSetting(key: string, value: string) {
+  saving.value = true;
+  try {
+    await settingsSet(key, value);
+    pushToast("success", "设置已保存");
+    await load();
+  } catch (err) {
+    showError(err, "保存设置失败");
+  } finally {
+    saving.value = false;
+  }
+}
+
+// —— 悬浮窗外观 ——
+const widgetOpacity = computed(() => Number(settingValue("widget.opacity") || 255));
+const hasBg = computed(() => !!settingValue("widget.bg_image"));
+
+async function saveWidgetOpacity(v: number) {
+  if (!Number.isFinite(v) || v < 60 || v > 255) {
+    pushToast("error", "不透明度范围为 24%-100%");
+    return;
+  }
+  await saveSetting("widget.opacity", String(Math.round(v)));
+}
+
+async function onTextColor(e: Event) {
+  const v = (e.target as HTMLInputElement).value;
+  await saveSetting("widget.text_color", v);
+}
+
+async function clearColor() {
+  await saveSetting("widget.text_color", "");
+}
+
+async function onBgFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 8 * 1024 * 1024) {
+    pushToast("error", "图片过大（超过 8MB），请先压缩");
+    return;
+  }
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+    // 缩放到宽 512 的 PNG，控制存储与绘制开销
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error("解析图片失败"));
+      im.src = dataUrl;
+    });
+    const scale = Math.min(1, 512 / img.width);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 不可用");
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const b64 = canvas.toDataURL("image/png").split(",")[1];
+    if (b64.length > 1_500_000) {
+      pushToast("error", "图片缩放后仍过大，请选择更简单的图片");
+      return;
+    }
+    await saveSetting("widget.bg_image", b64);
+  } catch (err) {
+    showError(err, "处理背景图失败");
+  } finally {
+    input.value = "";
+  }
+}
+
+async function clearBg() {
+  await saveSetting("widget.bg_image", "");
+}
+
+async function saveCredential(platformId: string, name: string, value: string) {
+  if (!value.trim()) {
+    pushToast("info", "请输入凭证值");
+    return;
+  }
+  try {
+    await platformCredentialSet(platformId, name, value.trim());
+    pushToast("success", "凭证已写入系统安全凭证库");
+    await load();
+  } catch (err) {
+    showError(err, "保存凭证失败");
+  }
+}
+
+async function deleteCredential(platformId: string, name: string) {
+  if (
+    !(await appConfirm({
+      title: "删除凭证",
+      message: `确认删除平台 ${platformId} 的凭证 ${name}？`,
+      danger: true,
+      confirmText: "删除",
+    }))
+  )
+    return;
+  try {
+    await platformCredentialDelete(platformId, name);
+    pushToast("success", "凭证已删除");
+    await load();
+  } catch (err) {
+    showError(err, "删除凭证失败");
+  }
+}
+
+async function doBackup() {
+  try {
+    const path = await save({
+      title: "备份数据库",
+      defaultPath: `agkehub-backup-${new Date().toISOString().slice(0, 10)}.db`,
+      filters: [{ name: "SQLite", extensions: ["db"] }],
+    });
+    if (!path) return;
+    await databaseBackup(path);
+    pushToast("success", "数据库备份完成");
+  } catch (err) {
+    showError(err, "备份失败");
+  }
+}
+
+const dataDir = ref("");
+
+async function openDataDir() {
+  try {
+    await dataDirOpen();
+  } catch (err) {
+    showError(err, "打开数据目录失败");
+  }
+}
+</script>
+
+<template>
+  <div v-if="loading" class="muted">加载中…</div>
+  <template v-else>
+    <!-- 主题选择 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">主题选择</div>
+      <div class="grid" style="grid-template-columns: repeat(4, 1fr); gap: 12px">
+        <button
+          v-for="t in THEMES"
+          :key="t.id"
+          class="theme-card"
+          :class="{ active: theme === t.id }"
+          @click="applyTheme(t.id)"
+        >
+          <div class="theme-swatch">
+            <span v-for="c in t.swatch" :key="c" :style="{ background: c }" />
+          </div>
+          <div class="theme-name">{{ t.name }}</div>
+          <div class="muted">{{ t.desc }}</div>
+        </button>
+      </div>
+    </div>
+
+    <!-- 悬浮窗外观自定义 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">
+        <span>悬浮窗外观</span>
+        <span class="muted">背景图 / 字体颜色 / 不透明度，保存后立即生效</span>
+      </div>
+      <div class="grid" style="grid-template-columns: repeat(3, 1fr); gap: 14px">
+        <div class="field">
+          <label>背景图（{{ hasBg ? "已设置" : "未设置" }}，留空使用主题底色）</label>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <label class="btn btn-sm" style="cursor: pointer">
+              {{ hasBg ? "更换图片" : "选择图片" }}
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                style="display: none"
+                @change="onBgFile"
+              />
+            </label>
+            <button v-if="hasBg" class="btn btn-sm" @click="clearBg">恢复主题底色</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>字体颜色（仅覆盖悬浮窗文字）</label>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <input
+              type="color"
+              class="input"
+              style="width: 52px; height: 32px; padding: 2px"
+              :value="settingValue('widget.text_color') || '#ffffff'"
+              @change="onTextColor"
+            />
+            <button class="btn btn-sm" @click="clearColor">跟随主题</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>不透明度（{{ Math.round(widgetOpacity / 2.55) }}%）</label>
+          <input
+            type="range"
+            min="60"
+            max="255"
+            step="1"
+            style="width: 100%; margin-top: 6px"
+            :value="widgetOpacity"
+            @change="
+              saveWidgetOpacity(Number(($event.target as HTMLInputElement).value))
+            "
+          />
+        </div>
+      </div>
+    </div>
+
+    <!-- 外观自定义已移除：仅保留上方主题选择 -->
+
+    <!-- 关于面板已移至独立的「关于」页面 -->
+
+    <!-- 通用设置 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">通用设置</div>
+      <div class="grid" style="grid-template-columns: repeat(2, 1fr); gap: 12px">
+        <div class="field">
+          <label>最大并发数（默认 3，范围 1-64）</label>
+          <div style="display: flex; gap: 8px">
+            <input
+              class="input"
+              :value="settingValue('app.max_concurrency') || defaultFor('app.max_concurrency')"
+              @change="(e: Event) => saveSetting('app.max_concurrency', (e.target as HTMLInputElement).value)"
+            />
+          </div>
+        </div>
+        <div class="field">
+          <label>请求超时（秒，范围 1-300）</label>
+          <input
+            class="input"
+            :value="settingValue('app.timeout_seconds') || defaultFor('app.timeout_seconds')"
+            @change="(e: Event) => saveSetting('app.timeout_seconds', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>可重试请求最大尝试次数</label>
+          <input
+            class="input"
+            :value="settingValue('app.retry_max_attempts') || defaultFor('app.retry_max_attempts')"
+            @change="(e: Event) => saveSetting('app.retry_max_attempts', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>删除账号时默认保留历史记录</label>
+          <select
+            class="input"
+            :value="settingValue('app.keep_history_on_delete') || defaultFor('app.keep_history_on_delete')"
+            @change="(e: Event) => saveSetting('app.keep_history_on_delete', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="true">保留</option>
+            <option value="false">不保留</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <!-- 平台凭证配置 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">
+        <span>平台凭证配置</span>
+        <span class="muted">机密仅保存于 Windows 凭证管理器，数据库只存引用</span>
+      </div>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>平台</th>
+            <th>配置状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="c in overview?.platform_configs ?? []" :key="c.platform_id">
+            <td>{{ c.platform_id }}</td>
+            <td>
+              <span :class="'badge ' + (c.ready ? 'badge-ok' : 'badge-warn')">
+                {{ c.ready ? "已就绪" : "未配置" }}
+              </span>
+              <div v-if="c.message" class="muted" style="margin-top: 4px">{{ c.message }}</div>
+            </td>
+            <td>
+              <div v-if="CRED_FIELDS[c.platform_id]" class="actions-row" style="align-items: center">
+                <input
+                  v-model="credForm.value"
+                  class="input mono"
+                  type="password"
+                  :placeholder="CRED_FIELDS[c.platform_id].label"
+                  style="width: 240px"
+                />
+                <button
+                  class="btn btn-sm btn-primary"
+                  @click="
+                    saveCredential(
+                      c.platform_id,
+                      CRED_FIELDS[c.platform_id].name,
+                      credForm.value,
+                    );
+                    credForm.value = '';
+                  "
+                >
+                  保存
+                </button>
+                <button
+                  class="btn btn-sm btn-danger"
+                  @click="deleteCredential(c.platform_id, CRED_FIELDS[c.platform_id].name)"
+                >
+                  删除
+                </button>
+              </div>
+              <span v-else class="muted">无需凭证</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 平台参数（非敏感） -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">平台参数（非敏感配置）</div>
+      <div class="grid" style="grid-template-columns: repeat(2, 1fr); gap: 12px">
+        <div class="field">
+          <label>TRAE 企业版 API Base URL（https）</label>
+          <input
+            class="input mono"
+            :value="settingValue('trae_enterprise.base_url')"
+            placeholder="https://..."
+            @change="(e: Event) => saveSetting('trae_enterprise.base_url', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>TRAE 企业版 app_id</label>
+          <input
+            class="input mono"
+            :value="settingValue('trae_enterprise.app_id')"
+            placeholder="企业控制台应用凭据 app_id"
+            @change="(e: Event) => saveSetting('trae_enterprise.app_id', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>WorkBuddy / CodeBuddy 与 Qoder 个人账号</label>
+          <span class="muted">无需在此配置参数，请前往「账号」页面通过桌面端导入 / 扫码 / 粘贴 Token 登录。</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 数据安全 -->
+    <div class="panel">
+      <div class="panel-title">数据安全</div>
+      <div class="actions-row">
+        <button class="btn btn-primary" @click="doBackup">💾 备份数据库</button>
+        <span class="muted">
+          所有第三方请求使用 HTTPS；Token / Secret 不进入日志与普通配置文件。
+        </span>
+      </div>
+    </div>
+
+    <!-- 数据管理 -->
+    <div class="panel">
+      <div class="panel-title">数据管理</div>
+      <div class="actions-row">
+        <button class="btn" @click="openDataDir">📂 打开数据文件夹</button>
+        <span class="muted mono" v-if="dataDir">{{ dataDir }}</span>
+      </div>
+      <p class="muted" style="margin-top: 10px; font-size: 12.5px; line-height: 1.7">
+        数据全部持久化在本机，卸载重装或换机迁移只需拷贝此文件夹：<br />
+        · <b>agkehub.db</b> —— 账号、积分历史、签到记录、任务、日志（SQLite）<br />
+        · <b>凭证管理器</b> —— Token / API Key 由 Windows 凭证管理器加密保存（控制面板 → 凭据管理器 → Windows 凭据，服务名 Agkehub）<br />
+        · <b>主题与外观</b> —— 保存在 WebView 本地存储（跟随应用数据目录）<br />
+        · 迁移到新电脑：复制数据文件夹 + 导出凭证管理器中的 Agkehub 条目即可。
+      </p>
+    </div>
+  </template>
+</template>

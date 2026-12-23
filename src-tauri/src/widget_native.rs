@@ -1,0 +1,1281 @@
+//! 原生桌面余额小组件
+//!
+//! 用 Win32 API 直接绘制（无 WebView2 / 无浏览器内核）：
+//! - 内存占用 < 2MB，CPU 空闲时为 0（仅 30 秒一次的 DB 轻读）
+//! - 消息循环在独立线程，不依赖也不阻塞主窗口的 WebView
+//! - 标题栏拖动交给系统处理（WM_NCHITTEST → HTCAPTION），拖完即保存位置
+//! - 配色跟随前端主题（DB 设置项 widget.theme）
+//! - 数据来自本地 DB 快照；「刷新」按钮复用批量积分刷新链路，完成后自动重绘
+
+use crate::error::{AgError, AgResult};
+use crate::models::AccountFilter;
+use crate::state::AppState;
+use crate::{commands, services::Services};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use tauri::{AppHandle, Manager};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, FrameRect, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromRect, ReleaseDC,
+    RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, AlphaBlend, AC_SRC_OVER,
+    AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT, Ellipse,
+    FW_BOLD, FW_NORMAL, HDC, HFONT, HPEN, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    LWA_ALPHA, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+// 必须是 static：const 原子量每次使用都是新的临时值，存进去会立即丢失
+static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 应用图标（构建期内嵌，用于悬浮窗标题栏 logo）
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+const POS_KEY: &str = "widget.pos";
+const TIMER_RELOAD: usize = 1;
+const WM_RELOAD_DONE: u32 = WM_APP + 1;
+/// WM_MOUSELEAVE（windows-rs 归在 Win32_UI_Controls，为避免引入额外 feature 直接写值）
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+// 悬停目标
+const HOVER_NONE: u8 = 0;
+const HOVER_REFRESH: u8 = 1;
+const HOVER_MAIN: u8 = 2;
+const HOVER_CLOSE: u8 = 3;
+const HOVER_PIN: u8 = 4;
+
+/// 置顶偏好设置键（"0" = 不置顶，缺省置顶）
+const TOPMOST_KEY: &str = "widget.topmost";
+
+/// 设置保存后通知悬浮窗立即刷新（无需等 30s 定时器）
+pub fn notify_widget_reload() {
+    let hwnd = WIDGET_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_RELOAD_DONE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+// —— 主题配色（与前端 main.css 的 8 套主题一一对应） ——
+struct WidgetTheme {
+    bg: COLORREF,
+    panel: COLORREF,
+    accent: COLORREF,
+    text: COLORREF,
+    sub: COLORREF,
+    border: COLORREF,
+    btn: COLORREF,
+    /// 浅色主题：悬停时向黑色混合，深色主题向白色混合
+    light: bool,
+}
+
+/// "#rrggbb" → COLORREF(0x00BBGGRR)
+fn parse_color(hex: &str) -> COLORREF {
+    let h = hex.trim_start_matches('#');
+    let v = u32::from_str_radix(h, 16).unwrap_or(0x333333);
+    let r = v & 0xff;
+    let g = (v >> 8) & 0xff;
+    let b = (v >> 16) & 0xff;
+    COLORREF(r | (g << 8) | (b << 16))
+}
+
+/// 颜色按百分比混合：pct 为 b 的占比（0~100）
+fn blend(a: COLORREF, b: COLORREF, pct: u32) -> COLORREF {
+    let mix = |x: u32, y: u32| ((x * (100 - pct) + y * pct) / 100) & 0xff;
+    let ar = a.0 & 0xff;
+    let ag = (a.0 >> 8) & 0xff;
+    let ab = (a.0 >> 16) & 0xff;
+    let br = b.0 & 0xff;
+    let bg = (b.0 >> 8) & 0xff;
+    let bb = (b.0 >> 16) & 0xff;
+    COLORREF(mix(ar, br) | (mix(ag, bg) << 8) | (mix(ab, bb) << 16))
+}
+
+const WHITE: COLORREF = COLORREF(0x00FFFFFF);
+const BLACK: COLORREF = COLORREF(0x00000000);
+
+fn hover_color(c: COLORREF, light: bool) -> COLORREF {
+    if light {
+        blend(c, BLACK, 12)
+    } else {
+        blend(c, WHITE, 14)
+    }
+}
+
+fn theme_palette(id: &str) -> WidgetTheme {
+    // (bg, panel, accent, text, sub, border, btn, light)
+    let (bg, panel, accent, text, sub, border, btn, light) = match id {
+        // 暖橙火（浅色）
+        "fire" => (
+            "#fff8f3", "#ffe9dc", "#ea580c", "#3d2820", "#a1806f", "#f0d9c8", "#ffddc9", true,
+        ),
+        // 暖棕夜（深色）
+        "ember" => (
+            "#15120f", "#241d16", "#f97316", "#fff3ea", "#b39a86", "#38302a", "#2e251c", false,
+        ),
+        // 草莓奶油（浅色）
+        "cute" => (
+            "#fdf2f6", "#fce0ea", "#ec4899", "#4a2436", "#b38098", "#f3cfdf", "#fad4e4", true,
+        ),
+        // 深夜电蓝（深色）
+        "tech" => (
+            "#0b0f1d", "#131b31", "#38bdf8", "#eaf6ff", "#8fa3c0", "#1f2c4d", "#1a2647", false,
+        ),
+        // 雾灰简约（浅色）
+        "minimal" => (
+            "#fafafa", "#f0f0f0", "#475569", "#1f2937", "#9ca3af", "#e2e2e2", "#e8eaee", true,
+        ),
+        // 静谧森绿（深色）
+        "forest" => (
+            "#0d1a13", "#16281e", "#22c55e", "#eafff3", "#93b8a4", "#24402f", "#1d3527", false,
+        ),
+        // 黑金轻奢（深色）
+        "gold" => (
+            "#12110e", "#201d15", "#d4a017", "#fff8e6", "#b3a684", "#3a3423", "#2e2918", false,
+        ),
+        // 深空蓝紫（默认，深色）
+        _ => (
+            "#0a0e27", "#141a3a", "#4f7cff", "#eef1ff", "#9aa3c7", "#262e55", "#1c2347", false,
+        ),
+    };
+    WidgetTheme {
+        bg: parse_color(bg),
+        panel: parse_color(panel),
+        accent: parse_color(accent),
+        text: parse_color(text),
+        sub: parse_color(sub),
+        border: parse_color(border),
+        btn: parse_color(btn),
+        light,
+    }
+}
+
+// 96dpi 基准尺寸
+const W_BASE: i32 = 296;
+const TITLE_H: i32 = 36;
+const ROW_H: i32 = 26;
+const SECTION_H: i32 = 22;
+const FOOT_H: i32 = 42;
+const PAD: i32 = 10;
+const MAX_PLATFORM_ROWS: usize = 6;
+const MAX_EXTERNAL_ROWS: usize = 4;
+const NAME_COL_W: i32 = 170;
+const VALUE_COL_W: i32 = 100;
+
+struct WidgetState {
+    app: AppHandle,
+    svc: Arc<Services>,
+    dpi: u32,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_small: HFONT,
+    /// 标题栏 logo（解码后的 32bpp 预乘位图，尺寸 = LOGO_SIZE）
+    logo: Option<LogoBitmap>,
+    /// 自定义背景图（解码后的 32bpp 预乘位图，AlphaBlend 拉伸铺满）
+    bg: Option<LogoBitmap>,
+    /// 窗口整体透明度（255 = 不透明）
+    alpha: u8,
+    /// 自定义字体颜色（覆盖主题 text，派生覆盖 sub）
+    text_override: Option<COLORREF>,
+    platform: Vec<(String, String, String)>,
+    external: Vec<(String, String, String)>,
+    updated: String,
+    busy: bool,
+    topmost: bool,
+    theme: WidgetTheme,
+    /// 当前悬停的控件（HOVER_*）
+    hover: u8,
+    btn_refresh: RECT,
+    btn_pin: RECT,
+    btn_main: RECT,
+    btn_close: RECT,
+}
+
+/// 解码后的 logo 位图
+struct LogoBitmap {
+    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    size: i32,
+    w: i32,
+    h: i32,
+}
+
+// GDI 位图句柄可跨线程安全使用（仅作为只读绘制源）
+unsafe impl Send for LogoBitmap {}
+unsafe impl Sync for LogoBitmap {}
+
+impl Drop for LogoBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.hbmp.into());
+        }
+    }
+}
+
+/// PNG → 32bpp 预乘 BGRA DIB（AlphaBlend 需要），失败返回 None（画不了就不画 logo）
+fn decode_logo() -> Option<LogoBitmap> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as i32;
+    let h = info.height as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in buf.chunks_exact(4) {
+                let a = px[3] as u32;
+                bgra.push((px[2] as u32 * a / 255) as u8);
+                bgra.push((px[1] as u32 * a / 255) as u8);
+                bgra.push((px[0] as u32 * a / 255) as u8);
+                bgra.push(px[3]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in buf.chunks_exact(3) {
+                bgra.push(px[2]);
+                bgra.push(px[1]);
+                bgra.push(px[0]);
+                bgra.push(255);
+            }
+        }
+        _ => return None,
+    }
+
+    unsafe {
+        let hdc_screen = GetDC(None);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        // 负高度 = 自上而下行序，无需翻转
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(hdc_screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        ReleaseDC(None, hdc_screen);
+        let hbmp = hbmp.ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        Some(LogoBitmap { hbmp, size: w.min(h), w, h })
+    }
+}
+
+impl Drop for WidgetState {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font_title.into());
+            let _ = DeleteObject(self.font_body.into());
+            let _ = DeleteObject(self.font_small.into());
+        }
+    }
+}
+
+impl WidgetState {
+    /// 重建字体（DPI 变化时调用）
+    fn rebuild_fonts(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font_title.into());
+            let _ = DeleteObject(self.font_body.into());
+            let _ = DeleteObject(self.font_small.into());
+        }
+        self.font_title = make_font(self.dpi, 14, true);
+        self.font_body = make_font(self.dpi, 12, false);
+        self.font_small = make_font(self.dpi, 11, false);
+    }
+
+    fn hover_at(&self, x: i32, y: i32) -> u8 {
+        let hit = |r: &RECT| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if hit(&self.btn_close) {
+            HOVER_CLOSE
+        } else if hit(&self.btn_refresh) {
+            HOVER_REFRESH
+        } else if hit(&self.btn_pin) {
+            HOVER_PIN
+        } else if hit(&self.btn_main) {
+            HOVER_MAIN
+        } else {
+            HOVER_NONE
+        }
+    }
+}
+
+/// 当前是否已显示原生小组件
+pub fn widget_visible() -> bool {
+    WIDGET_HWND.load(Ordering::Relaxed) != 0
+}
+
+/// 切换小组件：已显示则关闭，否则创建原生窗口
+pub fn toggle_widget_impl(app: &AppHandle) -> AgResult<String> {
+    let hwnd = WIDGET_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        return Ok("小组件已关闭".to_string());
+    }
+    let svc = {
+        let st = app.state::<AppState>();
+        st.services.clone()
+    };
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name("agkehub-widget".into())
+        .spawn(move || unsafe { widget_thread(handle, svc) })
+        .map_err(|e| AgError::internal(format!("启动小组件线程失败：{e}")))?;
+    Ok("已固定到桌面".to_string())
+}
+
+fn scale(v: i32, dpi: u32) -> i32 {
+    (v * dpi as i32 + 48) / 96
+}
+
+fn make_font(dpi: u32, height: i32, bold: bool) -> HFONT {
+    let face = HSTRING::from("Microsoft YaHei UI");
+    unsafe {
+        CreateFontW(
+            -scale(height, dpi),
+            0,
+            0,
+            0,
+            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+            0,
+            0,
+            0,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn content_height(st: &WidgetState) -> i32 {
+    let dpi = st.dpi;
+    let row_h = scale(ROW_H, dpi);
+    let gap = scale(3, dpi);
+    let sec_h = scale(SECTION_H, dpi);
+    let pad = scale(PAD, dpi);
+    let half = pad / 2;
+    let title_h = scale(TITLE_H, dpi);
+
+    // 与 paint() 的纵向排布严格一致：标题 + 两个分组（点题 + 行卡片 + 行间距）+ 更新行 + 按钮
+    let section = |count: usize, max: usize| -> i32 {
+        if count == 0 {
+            sec_h + row_h + half
+        } else {
+            let shown = count.min(max) as i32;
+            let extra = i32::from(count > max);
+            sec_h + shown * (row_h + gap) + extra * row_h + half
+        }
+    };
+
+    half + title_h
+        + section(st.platform.len(), MAX_PLATFORM_ROWS)
+        + section(st.external.len(), MAX_EXTERNAL_ROWS)
+        + sec_h
+        + scale(FOOT_H, dpi)
+        + half
+}
+
+/// 从 DB 读取最新快照（微秒级，不触网）；同时同步主题配色
+fn reload(st: &mut WidgetState) {
+    let theme_id = st
+        .svc
+        .db
+        .get_setting("widget.theme")
+        .unwrap_or_else(|| "deep".to_string());
+    st.theme = theme_palette(&theme_id);
+    // 置顶偏好（默认置顶，保持历史行为）
+    st.topmost = st
+        .svc
+        .db
+        .get_setting(TOPMOST_KEY)
+        .map(|s| s != "0")
+        .unwrap_or(true);
+
+    // 透明度（60-255，255 不透明）
+    st.alpha = st
+        .svc
+        .db
+        .get_setting("widget.opacity")
+        .and_then(|s| s.parse().ok())
+        .map(|n: u16| n.clamp(60, 255) as u8)
+        .unwrap_or(255);
+
+    // 自定义字体颜色（#RRGGBB），覆盖主题文字色并派生次要色
+    st.text_override = st.svc.db.get_setting("widget.text_color").and_then(|s| {
+        let hex = s.trim().trim_start_matches('#');
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        // COLORREF = 0x00BBGGRR
+        Some(COLORREF(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF)))
+    });
+    if let Some(c) = st.text_override {
+        let (r, g, b) = (c.0 & 0xFF, (c.0 >> 8) & 0xFF, (c.0 >> 16) & 0xFF);
+        let dark = |x: u32| (x * 55 / 100) as u32;
+        st.theme.text = c;
+        st.theme.sub = COLORREF((dark(b) << 16) | (dark(g) << 8) | dark(r));
+    }
+
+    // 自定义背景图（base64 PNG）
+    st.bg = st
+        .svc
+        .db
+        .get_setting("widget.bg_image")
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(s.trim())
+                .ok()
+                .and_then(|bytes| decode_bg_png(&bytes))
+        });
+
+    let mut platform = Vec::new();
+    let mut filter = AccountFilter::default();
+    filter.enabled = Some(true);
+    if let Ok(accounts) = st.svc.db.list_accounts(&filter) {
+        for a in accounts {
+            if let Ok(Some(c)) = st.svc.db.credit_by_account(&a.id) {
+                if let Some(avail) = c.available_credits {
+                    platform.push((a.account_name, format_num(avail, &c.unit), a.platform_id.clone()));
+                }
+            }
+        }
+    }
+    let mut external = Vec::new();
+    if let Ok(entries) = st.svc.db.external_entries_with_balance() {
+        for (e, bal, _at) in entries {
+            if e.enabled && e.kind == "balance" {
+                if let Some(b) = bal {
+                    external.push((e.name, format_num(b, &e.currency), String::new()));
+                }
+            }
+        }
+    }
+    st.platform = platform;
+    st.external = external;
+    st.updated = chrono::Local::now().format("%H:%M:%S").to_string();
+}
+
+pub(crate) fn format_num(v: f64, unit: &str) -> String {
+    let s = format!("{:.2}", v)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string();
+    format!("{s} {unit}")
+}
+
+/// PNG 字节流 → 32bpp 预乘 BGRA DIB（背景图/平台 logo 用，支持任意尺寸）
+fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as i32;
+    let h = info.height as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in buf.chunks_exact(4) {
+                let a = px[3] as u32;
+                bgra.push((px[2] as u32 * a / 255) as u8);
+                bgra.push((px[1] as u32 * a / 255) as u8);
+                bgra.push((px[0] as u32 * a / 255) as u8);
+                bgra.push(px[3]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in buf.chunks_exact(3) {
+                bgra.push(px[2]);
+                bgra.push(px[1]);
+                bgra.push(px[0]);
+                bgra.push(255);
+            }
+        }
+        _ => return None,
+    }
+    unsafe {
+        let hdc_screen = GetDC(None);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(hdc_screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        ReleaseDC(None, hdc_screen);
+        let hbmp = hbmp.ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        Some(LogoBitmap { hbmp, size: w.min(h), w, h })
+    }
+}
+
+/// 平台 logo 位图缓存（进程级，include_bytes 打包、解码一次）
+fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
+    static LOGOS: OnceLock<HashMap<String, LogoBitmap>> = OnceLock::new();
+    LOGOS.get_or_init(|| {
+        let mut m = HashMap::new();
+        let entries: &[(&str, &[u8])] = &[
+            ("trae", include_bytes!("../assets/logo_trae.png").as_slice()),
+            ("codebuddy", include_bytes!("../assets/logo_codebuddy.png").as_slice()),
+            ("qoder", include_bytes!("../assets/logo_qoder.png").as_slice()),
+        ];
+        for (k, bytes) in entries {
+            if let Some(bmp) = decode_bg_png(bytes) {
+                m.insert((*k).to_string(), bmp);
+            }
+        }
+        m
+    })
+}
+
+/// platform_id → logo 缓存键
+fn logo_key(platform_id: &str) -> Option<&'static str> {
+    match platform_id {
+        "trae" | "trae_enterprise" => Some("trae"),
+        "workbuddy" => Some("codebuddy"),
+        "qoder" => Some("qoder"),
+        _ => None,
+    }
+}
+
+/// 按内容行数调整窗口高度（仅在变化时调用，避免闪烁）
+unsafe fn resize_to_content(hwnd: HWND, st: &WidgetState) {
+    let want = content_height(st);
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() && rc.bottom != want {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            scale(W_BASE, st.dpi),
+            want,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+/// 触发后台批量积分刷新（复用主窗口同一条链路），完成后通知窗口重绘
+fn spawn_refresh(app: AppHandle, hwnd: isize) {
+    tauri::async_runtime::spawn(async move {
+        let st = app.state::<AppState>();
+        let svc = st.services.clone();
+        let mut filter = AccountFilter::default();
+        filter.enabled = Some(true);
+        let accounts = svc.db.list_accounts(&filter).unwrap_or_default();
+        let _ = commands::credit::run_batch_refresh(&svc, &st.registry, accounts, None).await;
+        drop(st);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_RELOAD_DONE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// 把坐标收敛到所在显示器的工作区内（多显示器/拔掉副屏后不会跑到屏幕外）
+fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let probe = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = unsafe {
+        let mon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            let mut wa = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut wa as *mut RECT as *mut _),
+                Default::default(),
+            );
+            wa
+        }
+    };
+    let nx = x.clamp(work.left + 4, (work.right - w - 4).max(work.left + 4));
+    let ny = y.clamp(work.top + 4, (work.bottom - h - 4).max(work.top + 4));
+    (nx, ny)
+}
+
+unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
+    let Ok(hinstance) = GetModuleHandleW(None) else { return };
+    let hinstance = hinstance.into();
+    let class_name = HSTRING::from("AgkeHubWidgetClass");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(widget_wndproc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return;
+    }
+
+    let dpi = 96u32;
+    let initial_theme = theme_palette(
+        &svc.db
+            .get_setting("widget.theme")
+            .unwrap_or_else(|| "deep".to_string()),
+    );
+    let topmost = svc
+        .db
+        .get_setting(TOPMOST_KEY)
+        .map(|s| s != "0")
+        .unwrap_or(true);
+    let state = Box::new(WidgetState {
+        app,
+        svc,
+        dpi,
+        font_title: make_font(dpi, 14, true),
+        font_body: make_font(dpi, 12, false),
+        font_small: make_font(dpi, 11, false),
+        logo: decode_logo(),
+        bg: None,
+        alpha: 255,
+        text_override: None,
+        platform: Vec::new(),
+        external: Vec::new(),
+        updated: "--:--:--".into(),
+        busy: false,
+        topmost,
+        theme: initial_theme,
+        hover: HOVER_NONE,
+        btn_refresh: Default::default(),
+        btn_pin: Default::default(),
+        btn_main: Default::default(),
+        btn_close: Default::default(),
+    });
+
+    // 初始位置：上次保存的位置；否则主屏工作区右上角
+    let mut x = 0;
+    let mut y = 0;
+    let mut has_saved = false;
+    if let Some((sx, sy)) = state.svc.db.get_setting(POS_KEY).and_then(|s| {
+        s.split_once(',')
+            .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+    }) {
+        x = sx;
+        y = sy;
+        has_saved = true;
+    }
+    let w0 = scale(W_BASE, dpi);
+    let h0 = scale(320, dpi);
+    if !has_saved {
+        let mut wa = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut wa as *mut RECT as *mut _),
+            Default::default(),
+        );
+        x = wa.right - w0 - 16;
+        y = wa.top + 60;
+    }
+    let (x, y) = clamp_to_work_area(x, y, w0, h0);
+
+    let title = HSTRING::from("AgkeHub 小组件");
+    let ex_style = if topmost {
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+    } else {
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED
+    };
+    let hwnd = match CreateWindowExW(
+        ex_style,
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WS_POPUP,
+        x,
+        y,
+        w0,
+        h0,
+        None,
+        None,
+        Some(hinstance),
+        None,
+    ) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    // 分层窗口（初始不透明，reload 定时器/设置通知后应用用户透明度）
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+    // Win11 圆角窗口（Win10 上该调用失败则静默忽略）
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &DWMWCP_ROUND as *const _ as *const _,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+    let _ = SetTimer(Some(hwnd), TIMER_RELOAD, 30_000, None);
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
+    if !ptr.is_null() {
+        // 真实 DPI 可能与创建时的 96 不同（缩放屏）
+        let real_dpi = GetDpiForWindow(hwnd);
+        if real_dpi != 0 {
+            (*ptr).dpi = real_dpi;
+            (*ptr).rebuild_fonts();
+        }
+        reload(&mut *ptr);
+        resize_to_content(hwnd, &*ptr);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    WIDGET_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+
+    let mut msg = Default::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    WIDGET_HWND.store(0, Ordering::Relaxed);
+}
+
+/// 请求鼠标离开通知，否则标题栏移到窗口外时悬停态不会复位
+unsafe fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = TrackMouseEvent(&mut tme);
+}
+
+unsafe fn save_position(hwnd: HWND, st: &WidgetState) {
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_ok() {
+        let _ = st.svc.db.set_setting(POS_KEY, &format!("{},{}", r.left, r.top));
+    }
+}
+
+unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
+    match msg {
+        WM_NCHITTEST => {
+            // 标题栏（除关闭按钮外）交给系统拖动，其余按客户区处理
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if !ptr.is_null() {
+                let st = &*ptr;
+                if pt.y < scale(TITLE_H, st.dpi) {
+                    let c = &st.btn_close;
+                    let inside_close = pt.x >= c.left && pt.x <= c.right;
+                    if !inside_close {
+                        return LRESULT(HTCAPTION as isize);
+                    }
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_MOUSEMOVE => {
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            let st = &mut *ptr;
+            let x = (lp.0 & 0xFFFF) as u16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i32;
+            let h = st.hover_at(x, y);
+            if h != st.hover {
+                st.hover = h;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if h != HOVER_NONE {
+                track_mouse_leave(hwnd);
+            }
+            LRESULT(0)
+        }
+        m if m == WM_MOUSELEAVE_MSG => {
+            if !ptr.is_null() && (*ptr).hover != HOVER_NONE {
+                (*ptr).hover = HOVER_NONE;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if !ptr.is_null() && (*ptr).hover != HOVER_NONE {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hand));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN => {
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            let st = &mut *ptr;
+            let x = (lp.0 & 0xFFFF) as u16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i32;
+            let hit = |r: &RECT| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+            if hit(&st.btn_close) {
+                let _ = DestroyWindow(hwnd);
+            } else if hit(&st.btn_refresh) && !st.busy {
+                st.busy = true;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                spawn_refresh(st.app.clone(), hwnd.0 as isize);
+            } else if hit(&st.btn_pin) {
+                // 切换置顶并持久化偏好
+                st.topmost = !st.topmost;
+                let flag = if st.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(flag),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = st
+                    .svc
+                    .db
+                    .set_setting(TOPMOST_KEY, if st.topmost { "1" } else { "0" });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if hit(&st.btn_main) {
+                commands::widget::show_main(&st.app);
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            // 拖动结束即持久化位置（不等到关闭，避免异常退出丢位置）
+            if !ptr.is_null() {
+                save_position(hwnd, &*ptr);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_RELOAD as usize && !ptr.is_null() {
+                let st = &mut *ptr;
+                reload(st);
+                // 行数可能变化（新增账号/工具），高度跟着走，否则底部会被裁掉
+                resize_to_content(hwnd, st);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        m if m == WM_RELOAD_DONE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.busy = false;
+                reload(st);
+                resize_to_content(hwnd, st);
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !ptr.is_null() {
+                paint(hdc, &mut *ptr);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            let st = &mut *ptr;
+            st.dpi = (wp.0 & 0xFFFF).max(96) as u32;
+            st.rebuild_fonts();
+            if lp.0 != 0 {
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    scale(W_BASE, st.dpi),
+                    content_height(st),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                save_position(hwnd, &*ptr);
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_RELOAD);
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn paint(hdc: HDC, st: &mut WidgetState) {
+    // WS_POPUP 无非客户区：客户区即窗口尺寸
+    let w = scale(W_BASE, st.dpi);
+    let h = content_height(st);
+
+    // 双缓冲
+    let mem = CreateCompatibleDC(Some(hdc));
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old_bmp = SelectObject(mem, bmp.into());
+
+    let title_h = scale(TITLE_H, st.dpi);
+    let foot_h = scale(FOOT_H, st.dpi);
+    let pad = scale(PAD, st.dpi);
+    let row_h = scale(ROW_H, st.dpi);
+    let sec_h = scale(SECTION_H, st.dpi);
+
+    let full = RECT { left: 0, top: 0, right: w, bottom: h };
+    let th = &st.theme;
+
+    // 背景（整窗主题底色，与前端同款"卡片浮于底色"的层次感）
+    fill(mem, &full, th.bg);
+
+    // 自定义背景图：拉伸铺满窗口，再叠一层主题底色半透明遮罩保证文字可读
+    if let Some(bgimg) = &st.bg {
+        let bg_dc = CreateCompatibleDC(Some(hdc));
+        let old_bg = SelectObject(bg_dc, bgimg.hbmp.into());
+        let blend_full = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = AlphaBlend(mem, 0, 0, w, h, bg_dc, 0, 0, bgimg.w, bgimg.h, blend_full);
+        SelectObject(bg_dc, old_bg);
+        let _ = DeleteDC(bg_dc);
+        // 主题色遮罩（constant alpha，弱化背景突出文字）
+        let mask = CreateCompatibleDC(Some(hdc));
+        let mask_bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_mask = SelectObject(mask, mask_bmp.into());
+        fill(mask, &full, th.bg);
+        let blend_mask = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 150,
+            AlphaFormat: 0,
+        };
+        let _ = AlphaBlend(mem, 0, 0, w, h, mask, 0, 0, w, h, blend_mask);
+        SelectObject(mask, old_mask);
+        let _ = DeleteObject(mask_bmp.into());
+        let _ = DeleteDC(mask);
+    }
+
+    // —— 标题栏：主题底色 + logo + 标题 + 关闭按钮，底部一条强调色细线 ——
+    let tr = RECT { left: 0, top: 0, right: w, bottom: title_h };
+    let mut text_left = pad;
+    if let Some(logo) = &st.logo {
+        let ls = scale(20, st.dpi);
+        let lx = pad;
+        let ly = (title_h - ls) / 2;
+        let logo_dc = CreateCompatibleDC(Some(hdc));
+        let old_logo = SelectObject(logo_dc, logo.hbmp.into());
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = AlphaBlend(mem, lx, ly, ls, ls, logo_dc, 0, 0, logo.size, logo.size, blend);
+        SelectObject(logo_dc, old_logo);
+        let _ = DeleteDC(logo_dc);
+        text_left = pad + ls + scale(8, st.dpi);
+    }
+    let mut ttr = RECT { left: text_left, top: 0, right: tr.right, bottom: tr.bottom };
+    text(mem, "AgkeHub", &mut ttr, st.font_title, th.text, DT_LEFT);
+
+    // 关闭按钮（×）：圆角小方块，悬停高亮
+    let bw = scale(30, st.dpi);
+    let mut cr = tr;
+    cr.right -= 6;
+    cr.left = cr.right - bw;
+    cr.top = (title_h - scale(26, st.dpi)) / 2;
+    cr.bottom = cr.top + scale(26, st.dpi);
+    st.btn_close = cr;
+    if st.hover == HOVER_CLOSE {
+        round_fill(mem, &cr, scale(6, st.dpi), hover_color(th.panel, th.light), COLORREF(0));
+    }
+    let mut cx = cr;
+    text(mem, "×", &mut cx, st.font_title, th.text, DT_CENTER);
+
+    // 强调色细线（标题分隔，对应前端 topbar 的 accent 下划线）
+    let strip = RECT { left: 0, top: title_h - scale(2, st.dpi), right: w, bottom: title_h };
+    fill(mem, &strip, th.accent);
+
+    let mut y = title_h + pad / 2;
+
+    draw_section(
+        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
+        "平台账号积分", &st.platform, MAX_PLATFORM_ROWS, &mut y,
+    );
+    draw_section(
+        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
+        "AI 工具余额", &st.external, MAX_EXTERNAL_ROWS, &mut y,
+    );
+
+    // 更新时间（按钮区上方右侧，次要色）
+    let mut ur = RECT { left: 0, top: y, right: w - pad, bottom: y + sec_h };
+    text(mem, &format!("更新于 {}", st.updated), &mut ur, st.font_small, th.sub, DT_RIGHT);
+
+    // 底部按钮（圆角，与前端按钮同款观感）：刷新 | 置顶切换 | 主窗
+    let gap = scale(6, st.dpi);
+    let btn_w = (w - pad * 2 - gap * 2) / 3;
+    let bh = foot_h - scale(10, st.dpi);
+    let mut r1 = RECT {
+        left: pad,
+        top: h - foot_h + 5,
+        right: pad + btn_w,
+        bottom: h - foot_h + 5 + bh,
+    };
+    st.btn_refresh = r1;
+    // 刷新按钮：主题色底白字；刷新中降级为面板色 + 次要文字
+    let (bg, fg) = if st.busy {
+        (th.btn, th.sub)
+    } else if st.hover == HOVER_REFRESH {
+        (hover_color(th.accent, th.light), WHITE)
+    } else {
+        (th.accent, WHITE)
+    };
+    let label = if st.busy { "刷新中…" } else { "⟳ 刷新" };
+    round_button(mem, label, &mut r1, st.font_body, bg, fg, scale(7, st.dpi));
+
+    // 置顶切换按钮：显示当前状态，点击切换
+    let mut r2 = RECT {
+        left: r1.right + gap,
+        top: r1.top,
+        right: r1.right + gap + btn_w,
+        bottom: r1.bottom,
+    };
+    st.btn_pin = r2;
+    let bg_pin = if st.hover == HOVER_PIN {
+        hover_color(th.btn, th.light)
+    } else {
+        th.btn
+    };
+    let pin_label = if st.topmost { "取消置顶" } else { "置顶" };
+    round_button(mem, pin_label, &mut r2, st.font_body, bg_pin, th.text, scale(7, st.dpi));
+
+    let mut r3 = RECT {
+        left: r2.right + gap,
+        top: r1.top,
+        right: r2.right + gap + btn_w,
+        bottom: r1.bottom,
+    };
+    st.btn_main = r3;
+    let bg2 = if st.hover == HOVER_MAIN {
+        hover_color(th.btn, th.light)
+    } else {
+        th.btn
+    };
+    round_button(mem, "▣ 主窗", &mut r3, st.font_body, bg2, th.text, scale(7, st.dpi));
+
+    // 外边框（细，主题边色）
+    frame(hdc, &full, th.border);
+
+    let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_section(
+    hdc: HDC,
+    w: i32,
+    pad: i32,
+    sec_h: i32,
+    row_h: i32,
+    dpi: u32,
+    font_small: HFONT,
+    font_body: HFONT,
+    th: &WidgetTheme,
+    label: &str,
+    rows: &[(String, String, String)],
+    max: usize,
+    y: &mut i32,
+) {
+    // 分组标题：强调色圆点 + 文字（对应前端侧边栏的 active 圆点风格）
+    let dot = scale(6, dpi);
+    let dot_r = RECT {
+        left: pad,
+        top: *y + (sec_h - dot) / 2,
+        right: pad + dot,
+        bottom: *y + (sec_h - dot) / 2 + dot,
+    };
+    let brush = CreateSolidBrush(th.accent);
+    let old_brush = SelectObject(hdc, brush.into());
+    let _ = Ellipse(hdc, dot_r.left, dot_r.top, dot_r.right, dot_r.bottom);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(brush.into());
+    let mut lr = RECT {
+        left: pad + dot + scale(6, dpi),
+        top: *y,
+        right: w - pad,
+        bottom: *y + sec_h,
+    };
+    text(hdc, label, &mut lr, font_small, th.sub, DT_LEFT);
+    *y += sec_h;
+    if rows.is_empty() {
+        let mut er = RECT { left: pad + 4, top: *y, right: w - pad, bottom: *y + row_h };
+        text(hdc, "暂无数据", &mut er, font_body, th.sub, DT_LEFT);
+        *y += row_h + pad / 2;
+        return;
+    }
+    let shown = rows.len().min(max);
+    let ls = scale(16, dpi);
+    for (name, val, pid) in rows.iter().take(shown) {
+        let rr = RECT { left: pad, top: *y, right: w - pad, bottom: *y + row_h };
+        // 圆角行卡片：面板色填充 + 细边框（与前端 stat-card 一致的层次）
+        round_fill(hdc, &rr, scale(6, dpi), th.panel, th.border);
+        // 平台 logo：行卡片左端，垂直居中（外部余额行无 logo，仅留同样缩进对齐）
+        if let Some(key) = logo_key(pid) {
+            if let Some(bmp) = platform_logos().get(key) {
+                let ly = *y + (row_h - ls) / 2;
+                let logo_dc = CreateCompatibleDC(Some(hdc));
+                let old_logo = SelectObject(logo_dc, bmp.hbmp.into());
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = AlphaBlend(
+                    hdc,
+                    pad + 10,
+                    ly,
+                    ls,
+                    ls,
+                    logo_dc,
+                    0,
+                    0,
+                    bmp.w,
+                    bmp.h,
+                    blend,
+                );
+                SelectObject(logo_dc, old_logo);
+                let _ = DeleteDC(logo_dc);
+            }
+        }
+        let mut nr = rr;
+        nr.left += 10 + ls + scale(6, dpi);
+        nr.right = nr.left + scale(NAME_COL_W, dpi);
+        text(hdc, name, &mut nr, font_body, th.text, DT_LEFT | DT_END_ELLIPSIS);
+        let mut vr = rr;
+        vr.right -= 10;
+        vr.left = vr.right - scale(VALUE_COL_W, dpi);
+        text(hdc, val, &mut vr, font_body, th.accent, DT_RIGHT);
+        *y += row_h + scale(3, dpi);
+    }
+    if rows.len() > shown {
+        let mut er = RECT { left: pad + 4, top: *y, right: w - pad, bottom: *y + row_h };
+        let more = format!("…还有 {} 个", rows.len() - shown);
+        text(hdc, &more, &mut er, font_small, th.sub, DT_LEFT);
+        *y += row_h;
+    }
+    *y += pad / 2;
+}
+
+unsafe fn fill(hdc: HDC, r: &RECT, c: COLORREF) {
+    let brush = CreateSolidBrush(c);
+    FillRect(hdc, r, brush);
+    // FillRect 用完即可释放（FillRect 是即时绘制的，不持有画刷）
+    let _ = DeleteObject(brush.into());
+}
+
+/// 画 1px 边框（画刷即时释放，避免每次重绘泄漏 GDI 对象）
+unsafe fn frame(hdc: HDC, r: &RECT, c: COLORREF) {
+    let brush = CreateSolidBrush(c);
+    let _ = FrameRect(hdc, r, brush);
+    let _ = DeleteObject(brush.into());
+}
+
+/// 圆角填充（填充 + 边框一体的 RoundRect，对应前端卡片观感；border 为 0 则用填充色描边即无边效果）
+unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORREF, border_c: COLORREF) {
+    let brush = CreateSolidBrush(fill_c);
+    let pen = CreatePen(PS_SOLID, 1, if border_c.0 == 0 { fill_c } else { border_c });
+    let old_brush = SelectObject(hdc, brush.into());
+    let old_pen = SelectObject(hdc, pen.into());
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(pen.into());
+    let _ = DeleteObject(brush.into());
+}
+
+unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {
+    let old = SelectObject(hdc, font.into());
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    let _ = DrawTextW(hdc, &mut wide, r, fmt | DT_SINGLELINE | DT_VCENTER);
+    let _ = SelectObject(hdc, old);
+}
+
+/// 圆角按钮：圆角填充 + 居中文字
+unsafe fn round_button(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, bg: COLORREF, fg: COLORREF, radius: i32) {
+    round_fill(hdc, r, radius, bg, COLORREF(0));
+    text(hdc, s, r, font, fg, DT_CENTER);
+}

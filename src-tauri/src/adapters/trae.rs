@@ -1,0 +1,576 @@
+//! TRAE 个人版适配器（会话协议版）
+//!
+//! 基于官方桌面客户端使用的会话接口（api.trae.cn）：
+//! - 鉴权头：Authorization: Cloud-IDE-JWT <ideToken> + x-device-id
+//! - 每日签到状态 / 领取（checkin_credits）
+//! - 积分余额（pay entitlement usage_summary）
+//! - RefreshToken 两轮交换轮换（oauth/ExchangeToken）
+//!
+//! 凭据来源：桌面端凭据导入 / 手动粘贴。限流与风控以 HTTP 200 + body code 表达。
+
+use crate::adapters::PlatformAdapter;
+use crate::error::{AgError, AgResult, ErrorCode};
+use crate::models::*;
+use crate::services::{http, logger, Services};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+pub const API_BASE: &str = "https://api.trae.cn";
+/// TRAE 桌面端 Token 交换使用的 ClientID
+const EXCHANGE_CLIENT_ID: &str = "ono9krqynydwx5";
+
+pub struct TraeAdapter {
+    services: Arc<Services>,
+}
+
+impl TraeAdapter {
+    pub fn new(services: Arc<Services>) -> Self {
+        Self { services }
+    }
+
+    /// 组装会话请求头
+    fn session_headers(bundle: &TokenBundle) -> Vec<(String, String)> {
+        let mut h = vec![(
+            "Authorization".to_string(),
+            format!("Cloud-IDE-JWT {}", bundle.access_token),
+        )];
+        if let Some(device) = bundle.extra_str("device_id") {
+            h.push(("x-device-id".to_string(), device));
+        }
+        h.push(("x-device-brand".to_string(), "Agkehub".to_string()));
+        h.push(("x-device-type".to_string(), "desktop".to_string()));
+        if let Some(uid) = bundle.open_id.clone().or_else(|| bundle.extra_str("user_id")) {
+            h.push(("x-user-id".to_string(), uid));
+        }
+        h
+    }
+
+    /// 签到请求头：使用账号专属的 15 位派生设备号（见 sign_device_id）
+    fn sign_headers(bundle: &TokenBundle, account_id: &str) -> Vec<(String, String)> {
+        let mut h = Self::session_headers(bundle);
+        let dev = Self::sign_device_id(bundle, account_id);
+        h.retain(|(k, _)| k != "x-device-id");
+        h.push(("x-device-id".to_string(), dev));
+        h
+    }
+
+    /// 签到专用设备号：每账号独立且固定的 15 位数字。
+    /// 开源社区实测（magpie 插件 0.2.16→0.2.30）：19/16 位 device_id 签到被 9074 拒绝，
+    /// 15 位可被接受（随机未注册的也行）；同一设备号一天只能签一个账号，
+    /// 因此按账号 uid 确定性派生，永不轮换、互不相同、首位非 0。
+    fn sign_device_id(bundle: &TokenBundle, account_id: &str) -> String {
+        // 用户手动补填过 15 位签到设备号则直接用
+        if let Some(d) = bundle.extra_str("checkin_device_id") {
+            let ok = d.len() == 15
+                && d.chars().all(|c| c.is_ascii_digit())
+                && !d.starts_with('0');
+            if ok {
+                return d.to_string();
+            }
+        }
+        let seed = bundle
+            .open_id
+            .clone()
+            .or_else(|| bundle.extra_str("user_id"))
+            .or_else(|| bundle.extra_str("device_id"))
+            .unwrap_or_else(|| account_id.to_string());
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(format!("agkehub-trae-sign:{seed}"));
+        let bytes = hasher.finalize();
+        let mut digits: String = bytes.iter().map(|b| char::from(b'0' + (b % 10))).take(15).collect();
+        if digits.starts_with('0') {
+            digits.replace_range(0..1, "1");
+        }
+        digits
+    }
+
+    /// POST 并解析 HTTP 200 的 JSON（body code 表达业务状态）
+    async fn session_post(
+        &self,
+        account_id: &str,
+        path: &str,
+        bundle: &TokenBundle,
+        body: &Value,
+    ) -> AgResult<Value> {
+        self.session_post_headers(account_id, path, bundle, body, Self::session_headers(bundle))
+            .await
+    }
+
+    /// 指定请求头的 POST（签到链路使用账号专属设备号）
+    async fn session_post_headers(
+        &self,
+        account_id: &str,
+        path: &str,
+        bundle: &TokenBundle,
+        body: &Value,
+        headers: Vec<(String, String)>,
+    ) -> AgResult<Value> {
+        let url = format!("{API_BASE}{path}");
+        let resp: Value = http::post_json(
+            &self.services,
+            &url,
+            &headers,
+            body,
+            "trae",
+        )
+        .await?;
+        self.check_body_code(&resp).map_err(|e| {
+            let e = e.with_platform("trae").with_account(account_id);
+            logger::log_event(
+                &self.services,
+                "warn",
+                "adapter",
+                &format!("TRAE 接口 {path} 返回异常：{e}"),
+                Some("trae"),
+                Some(account_id),
+            );
+            e
+        })?;
+        Ok(resp)
+    }
+
+    /// TRAE 以 HTTP 200 + body code 表达限流 / 风控 / 凭据失效
+    fn check_body_code(&self, resp: &Value) -> AgResult<()> {
+        let code = resp.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        let msg = resp
+            .get("message")
+            .or_else(|| resp.get("msg"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+        match code {
+            0 | 200 | 9095 => Ok(()),
+            // 已签到（9095 = 该设备今日已签）等幂等场景由调用方自行判断，这里放行
+            9074 => Err(AgError::new(
+                ErrorCode::RateLimited,
+                "TRAE 返回 9074：平台未接受本次签到的设备号。已启用账号专属 15 位设备号；\
+                 若仍出现，可能是账号被风控，请稍后在官方客户端正常签到一次后重试",
+            )),
+            429 => Err(AgError::new(
+                ErrorCode::RateLimited,
+                "TRAE 返回 429：请求过于频繁，请稍后重试",
+            )),
+            9004 => Err(AgError::user_action(
+                "TRAE 返回 9004：缺少有效设备号，请重新从桌面端导入凭据或补填设备号",
+            )),
+            1001 => Err(AgError::new(ErrorCode::AuthExpired, "TRAE 登录态已失效，请重新导入或粘贴 Token")),
+            401 | 403 => Err(AgError::new(
+                ErrorCode::AuthExpired,
+                format!("TRAE 鉴权失败（{code}）：{msg}"),
+            )),
+            _ => Err(AgError::new(
+                ErrorCode::PlatformError,
+                format!("TRAE 返回业务码 {code}：{msg}"),
+            )),
+        }
+    }
+
+    fn device_missing(&self, bundle: &TokenBundle) -> AgResult<()> {
+        if bundle.extra_str("device_id").is_none() {
+            return Err(AgError::user_action(
+                "该账号缺少设备号（device_id）。TRAE 接口要求真实设备号，\
+                 请重新从桌面端导入凭据，或在编辑凭据时补填。",
+            )
+            .with_platform("trae"));
+        }
+        Ok(())
+    }
+
+    /// 用 RefreshToken 完成一轮 Token 交换
+    async fn exchange_once(&self, refresh_token: &str, user_id: Option<&str>) -> AgResult<Value> {
+        let url = format!("{API_BASE}/cloudide/api/v3/trae/oauth/ExchangeToken");
+        let body = serde_json::json!({
+            "ClientID": EXCHANGE_CLIENT_ID,
+            "RefreshToken": refresh_token,
+            "ClientSecret": "-",
+            "UserID": user_id.unwrap_or(""),
+        });
+        let resp = self
+            .services
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AgError::from(e).with_platform("trae"))?;
+        let resp = http::ensure_ok(&self.services, resp, "trae").await?;
+        let resp = http::ensure_ok(&self.services, resp, "trae").await?;
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("交换响应解析失败：{e}")))?;
+        self.check_body_code(&v)?;
+        Ok(v)
+    }
+
+    /// 执行两轮交换完成 RefreshToken 轮换，返回新 TokenBundle
+    async fn rotate_token(&self, bundle: &TokenBundle) -> AgResult<TokenBundle> {
+        let refresh = bundle
+            .refresh_token
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AgError::user_action("该账号没有 RefreshToken，无法自动刷新，请重新粘贴 Token")
+                    .with_platform("trae")
+            })?;
+        let user_id = bundle.open_id.clone().or_else(|| bundle.extra_str("user_id"));
+        // 第一轮：换取中间凭据
+        let first = self.exchange_once(&refresh, user_id.as_deref()).await?;
+        let mid_refresh = first
+            .get("refreshToken")
+            .or_else(|| first.get("refresh_token"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or(refresh);
+        // 第二轮：完成轮换
+        let second = self.exchange_once(&mid_refresh, user_id.as_deref()).await?;
+        let new_access = second
+            .get("token")
+            .or_else(|| second.get("accessToken"))
+            .or_else(|| second.get("access_token"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| AgError::new(ErrorCode::InvalidResponse, "交换响应缺少 token"))?;
+        let new_refresh = second
+            .get("refreshToken")
+            .or_else(|| second.get("refresh_token"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or(mid_refresh);
+
+        let mut new_bundle = TokenBundle::new(new_access).with_refresh(new_refresh);
+        new_bundle.open_id = user_id;
+        new_bundle.extra = bundle.extra.clone();
+        Ok(new_bundle)
+    }
+}
+
+#[async_trait]
+impl PlatformAdapter for TraeAdapter {
+    fn services(&self) -> &Arc<Services> {
+        &self.services
+    }
+
+    fn info(&self) -> PlatformInfo {
+        PlatformInfo {
+            platform_id: "trae".into(),
+            platform_name: "TRAE 个人版".into(),
+            description: "TRAE 个人账号：每日签到、积分余额查询。凭据来自桌面端导入或手动粘贴 Token。".into(),
+            homepage_url: "https://www.trae.cn".into(),
+            official_checkin_url: Some("https://www.trae.cn".into()),
+            requires_config: false,
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            account_profile: false,
+            credit_balance: true,
+            usage_statistics: false,
+            checkin_status: true,
+            checkin_automation: true,
+            manual_checkin: true,
+            token_refresh: true,
+        }
+    }
+
+    fn login_methods(&self) -> Vec<String> {
+        vec!["desktop_import".to_string(), "token_paste".to_string()]
+    }
+
+    async fn authorize(&self, _account_id: &str) -> AgResult<AuthStart> {
+        Err(AgError::user_action(
+            "TRAE 个人版无公开网页授权流程。请使用「桌面端导入」或「粘贴 Token」方式登录。",
+        )
+        .with_platform("trae"))
+    }
+
+    async fn apply_credentials(
+        &self,
+        account_id: &str,
+        credentials: &Value,
+    ) -> AgResult<AuthOutcome> {
+        let token = credentials
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AgError::validation("缺少 token（TRAE 客户端登录态 Token）"))?
+            .trim()
+            .to_string();
+
+        let mut bundle = TokenBundle::new(token);
+        if let Some(r) = credentials.get("refresh_token").and_then(|v| v.as_str()) {
+            if !r.trim().is_empty() {
+                bundle = bundle.with_refresh(r.trim().to_string());
+            }
+        }
+        for key in ["user_id", "device_id"] {
+            if let Some(v) = credentials.get(key).and_then(|v| v.as_str()) {
+                if !v.trim().is_empty() {
+                    bundle.set_extra(key, v.trim().to_string());
+                }
+            }
+        }
+        if let Some(uid) = credentials.get("user_id").and_then(|v| v.as_str()) {
+            bundle.open_id = Some(uid.trim().to_string());
+        }
+
+        // 先保存再校验：凭据保留在本地，校验只决定授权状态，不阻塞账号创建。
+        // 校验失败（网络 / 限流 / 风控 / 凭据待补全）时标记为待验证，用户可稍后重新验证。
+        self.save_token(account_id, &bundle)?;
+        let status = match self.validate_auth(account_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                logger::log_event(
+                    &self.services,
+                    "warn",
+                    "auth",
+                    &format!("TRAE 凭据已保存，在线校验未完成：{}", e.message),
+                    Some("trae"),
+                    Some(account_id),
+                );
+                self.set_account_auth_status(account_id, AuthStatus::Pending)?;
+                return Ok(AuthOutcome {
+                    account_id: account_id.to_string(),
+                    platform_id: "trae".to_string(),
+                    platform_account_id: bundle.open_id.clone(),
+                    nickname: None,
+                    auth_status: AuthStatus::Pending,
+                });
+            }
+        };
+        if status != AuthStatus::Authorized {
+            logger::log_event(
+                &self.services,
+                "warn",
+                "auth",
+                "TRAE 凭据已保存，平台拒绝当前登录态，请核对 Token 与设备号后重新粘贴",
+                Some("trae"),
+                Some(account_id),
+            );
+            self.set_account_auth_status(account_id, status)?;
+            return Ok(AuthOutcome {
+                account_id: account_id.to_string(),
+                platform_id: "trae".to_string(),
+                platform_account_id: bundle.open_id.clone(),
+                nickname: None,
+                auth_status: status,
+            });
+        }
+        logger::log_event(
+            &self.services,
+            "info",
+            "auth",
+            "TRAE 账号凭据导入成功",
+            Some("trae"),
+            Some(account_id),
+        );
+        Ok(AuthOutcome {
+            account_id: account_id.to_string(),
+            platform_id: "trae".to_string(),
+            platform_account_id: bundle.open_id.clone(),
+            nickname: None,
+            auth_status: AuthStatus::Authorized,
+        })
+    }
+
+    async fn refresh_auth(&self, account_id: &str) -> AgResult<()> {
+        let bundle = self.load_token(account_id)?;
+        let new_bundle = self.rotate_token(&bundle).await?;
+        self.save_token(account_id, &new_bundle)?;
+        self.set_account_auth_status(account_id, AuthStatus::Authorized)?;
+        logger::log_event(
+            &self.services,
+            "info",
+            "auth",
+            "TRAE Token 已刷新（RefreshToken 已轮换写回）",
+            Some("trae"),
+            Some(account_id),
+        );
+        Ok(())
+    }
+
+    async fn validate_auth(&self, account_id: &str) -> AgResult<AuthStatus> {
+        let bundle = match self.services.creds.load_token(account_id)? {
+            Some(b) => b,
+            None => return Ok(AuthStatus::Pending),
+        };
+        match self.fetch_checkin_state(account_id, &bundle).await {
+            Ok(_) => {
+                self.set_account_auth_status(account_id, AuthStatus::Authorized)?;
+                Ok(AuthStatus::Authorized)
+            }
+            Err(e) if e.code == ErrorCode::AuthExpired => {
+                self.set_account_auth_status(account_id, AuthStatus::Expired)?;
+                Ok(AuthStatus::Expired)
+            }
+            Err(e) if e.code == ErrorCode::RateLimited => {
+                // 限流不代表凭据失效
+                Ok(AuthStatus::Authorized)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn get_credit_balance(&self, account_id: &str) -> AgResult<CreditInfo> {
+        let bundle = self.load_token(account_id)?;
+        self.device_missing(&bundle)?;
+        let resp = self
+            .session_post(account_id, "/trae/api/v2/pay/user_current_entitlement_list", &bundle, &serde_json::json!({}))
+            .await?;
+        let usage = resp.get("usage_summary").cloned().unwrap_or(Value::Null);
+        let total = usage
+            .get("total_amount")
+            .and_then(|v| v.as_f64())
+            .or_else(|| usage.get("totalAmount").and_then(|v| v.as_f64()));
+        let consumed = usage
+            .get("consumed_amount")
+            .and_then(|v| v.as_f64())
+            .or_else(|| usage.get("consumedAmount").and_then(|v| v.as_f64()));
+        let available = total.zip(consumed).map(|(t, c)| t - c);
+        if total.is_none() {
+            return Err(AgError::new(
+                ErrorCode::InvalidResponse,
+                "TRAE 积分响应缺少 usage_summary 字段",
+            )
+            .with_platform("trae")
+            .with_account(account_id));
+        }
+        Ok(CreditInfo {
+            account_id: account_id.to_string(),
+            platform_id: "trae".to_string(),
+            account_scope: "personal".to_string(),
+            total_credits: total,
+            available_credits: available,
+            used_credits: consumed,
+            unit: "credits".to_string(),
+            data_status: "ok".to_string(),
+            data_source: Some("platform_api".to_string()),
+            updated_at: Some(now_rfc3339()),
+        })
+    }
+
+    /// 查询签到状态（checked_in 字段）
+    async fn get_checkin_status(&self, account_id: &str) -> AgResult<CheckinStatusInfo> {
+        let bundle = self.load_token(account_id)?;
+        let state = self.fetch_checkin_state(account_id, &bundle).await?;
+        let status = if state.checked_in {
+            "checked_in"
+        } else if state.enable {
+            "not_checked_in"
+        } else {
+            "unknown"
+        };
+        Ok(CheckinStatusInfo {
+            account_id: account_id.to_string(),
+            platform_id: "trae".to_string(),
+            checkin_date: today_date(),
+            status: status.to_string(),
+        })
+    }
+
+    async fn execute_checkin(&self, account_id: &str) -> AgResult<CheckinRecord> {
+        let bundle = self.load_token(account_id)?;
+        // 签到用账号专属 15 位派生设备号（同设备多账号互不冲突）
+        let headers = Self::sign_headers(&bundle, account_id);
+        let resp = self
+            .session_post_headers(
+                account_id,
+                "/trae/api/v2/ug/checkin_credits/claim",
+                &bundle,
+                &serde_json::json!({}),
+                headers.clone(),
+            )
+            .await?;
+        let code = resp.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        let reward_amount = resp
+            .get("credits")
+            .or_else(|| resp.get("amount"))
+            .and_then(|v| v.as_f64());
+
+        // code != 0（含 9095 该设备今日已签）时复核状态：可能为幂等（今天已签）
+        let (status, reward) = if code == 0 {
+            ("success", reward_amount.map(|a| a.to_string()))
+        } else {
+            let state = self
+                .fetch_checkin_state_headers(account_id, &bundle, headers)
+                .await?;
+            if state.checked_in {
+                ("success", Some("当日已签到（平台幂等）".to_string()))
+            } else {
+                return Err(AgError::new(
+                    ErrorCode::PlatformError,
+                    format!("TRAE 签到失败：业务码 {code}"),
+                )
+                .with_platform("trae")
+                .with_account(account_id));
+            }
+        };
+
+        logger::log_event(
+            &self.services,
+            "info",
+            "checkin",
+            &format!("TRAE 签到执行完成：{status}"),
+            Some("trae"),
+            Some(account_id),
+        );
+        Ok(CheckinRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            account_id: account_id.to_string(),
+            platform_id: "trae".to_string(),
+            checkin_date: today_date(),
+            status: status.to_string(),
+            reward,
+            operation_type: CHECKIN_OP_API.to_string(),
+            verified: true,
+            source: "platform_api".to_string(),
+            created_at: now_rfc3339(),
+        })
+    }
+
+    fn official_checkin_url(&self) -> Option<String> {
+        Some("https://www.trae.cn".into())
+    }
+}
+
+struct TraeCheckinState {
+    enable: bool,
+    checked_in: bool,
+}
+
+impl TraeAdapter {
+    async fn fetch_checkin_state(&self, account_id: &str, bundle: &TokenBundle) -> AgResult<TraeCheckinState> {
+        // 状态查询与签到使用同一账号专属设备号，状态才对应得上
+        let headers = Self::sign_headers(bundle, account_id);
+        self.fetch_checkin_state_headers(account_id, bundle, headers)
+            .await
+    }
+
+    async fn fetch_checkin_state_headers(
+        &self,
+        account_id: &str,
+        bundle: &TokenBundle,
+        headers: Vec<(String, String)>,
+    ) -> AgResult<TraeCheckinState> {
+        let resp = self
+            .session_post_headers(
+                account_id,
+                "/trae/api/v2/ug/checkin_credits/status",
+                bundle,
+                &serde_json::json!({}),
+                headers,
+            )
+            .await?;
+        Ok(TraeCheckinState {
+            enable: resp.get("enable").and_then(|v| v.as_bool()).unwrap_or(false),
+            checked_in: resp
+                .get("checked_in")
+                .or_else(|| resp.get("checkedIn"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+    }
+}

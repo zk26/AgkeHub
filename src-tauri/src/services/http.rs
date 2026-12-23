@@ -1,0 +1,188 @@
+//! 带重试与退避的 HTTP 辅助（对应规范第八章）
+
+use crate::error::{AgError, AgResult, ErrorCode};
+use crate::services::Services;
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+/// 判断状态码是否可重试
+pub fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// 发送请求；对可重试错误采用指数退避（1s、2s、4s…）
+pub async fn send_with_retry(
+    _svc: &Services,
+    build: impl Fn() -> RequestBuilder,
+    max_attempts: u32,
+) -> AgResult<reqwest::Response> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let result = build().send().await;
+        match result {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(resp);
+                }
+                // 401/403 不允许无限重试
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    return Err(status_error(status, platform_of(&build())));
+                }
+                if is_retryable_status(status) && attempt < max_attempts {
+                    tokio::time::sleep(backoff(attempt)).await;
+                    continue;
+                }
+                if is_retryable_status(status) {
+                    return Err(AgError::new(
+                        ErrorCode::RateLimited,
+                        format!("平台持续返回 {status}，已达到最大重试次数"),
+                    ));
+                }
+                return Err(status_error(status, platform_of(&build())));
+            }
+            Err(e) => {
+                let retryable = e.is_timeout() || e.is_connect() || e.is_request();
+                if retryable && attempt < max_attempts {
+                    tokio::time::sleep(backoff(attempt)).await;
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    }
+}
+
+fn platform_of(_builder: &RequestBuilder) -> Option<String> {
+    None // 平台由调用方补充
+}
+
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_millis(1000u64.saturating_mul(1u64 << (attempt - 1).min(4)))
+}
+
+/// 将非成功状态映射为统一错误
+pub async fn ensure_ok(
+    svc: &Services,
+    resp: reqwest::Response,
+    platform_id: &str,
+) -> AgResult<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let snippet: String = body.chars().take(300).collect();
+    let mut err = match status {
+        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
+        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
+        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
+        _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
+    };
+    err = err.with_platform(platform_id);
+    crate::services::logger::log_event(
+        svc,
+        "warn",
+        "http",
+        &format!("{platform_id} 响应异常 {status}: {snippet}"),
+        Some(platform_id),
+        None,
+    );
+    Err(err)
+}
+
+/// GET + JSON 解析（自动重试）
+pub async fn get_json<T: DeserializeOwned>(
+    svc: &Services,
+    url: &str,
+    headers: &[(String, String)],
+    query: &[(String, String)],
+    platform_id: &str,
+) -> AgResult<T> {
+    let attempts = svc
+        .setting(crate::services::SET_RETRY_MAX_ATTEMPTS)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3u32);
+    let headers = headers.to_vec();
+    let query = query.to_vec();
+    let url = url.to_string();
+    let build = move || {
+        let mut b = svc.http.get(&url);
+        for (k, v) in &headers {
+            b = b.header(k, v);
+        }
+        if !query.is_empty() {
+            b = b.query(&query);
+        }
+        b
+    };
+    let resp = send_with_retry(svc, build, attempts).await?;
+    let resp = ensure_ok(svc, resp, platform_id).await?;
+    resp.json::<T>()
+        .await
+        .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("响应 JSON 解析失败：{e}")).with_platform(platform_id))
+}
+
+/// POST + JSON 解析（有副作用，不自动重试）
+pub async fn post_json<T: DeserializeOwned>(
+    svc: &Services,
+    url: &str,
+    headers: &[(String, String)],
+    body: &serde_json::Value,
+    platform_id: &str,
+) -> AgResult<T> {
+    let mut b = svc.http.post(url);
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    let resp = b
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| AgError::from(e).with_platform(platform_id))?;
+    let resp = ensure_ok(svc, resp, platform_id).await?;
+    resp.json::<T>()
+        .await
+        .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("响应 JSON 解析失败：{e}")).with_platform(platform_id))
+}
+
+/// 表单 POST（OAuth Token 接口）
+pub async fn post_form<T: DeserializeOwned>(
+    svc: &Services,
+    url: &str,
+    form: &[(&str, &str)],
+    platform_id: &str,
+) -> AgResult<T> {
+    let resp = svc
+        .http
+        .post(url)
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| AgError::from(e).with_platform(platform_id))?;
+    let resp = ensure_ok(svc, resp, platform_id).await?;
+    resp.json::<T>()
+        .await
+        .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("响应 JSON 解析失败：{e}")).with_platform(platform_id))
+}
+
+fn status_error(status: StatusCode, platform: Option<String>) -> AgError {
+    let mut err = match status {
+        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
+        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
+        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
+        _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
+    };
+    if let Some(p) = platform {
+        err = err.with_platform(p);
+    }
+    err
+}
+
+/// 构造 GET 请求（供 send_with_retry 使用）
+pub fn http_get(svc: &Services, url: &str) -> RequestBuilder {
+    let _ = Method::GET;
+    svc.http.get(url)
+}

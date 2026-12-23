@@ -1,0 +1,19 @@
+# Node
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# 构建产物
+release/
+
+# 本地工具产物
+.screenshots/
+.trae-html-share-packages/
+
+# 日志与临时文件
+*.log
+.DS_Store
+Thumbs.db
