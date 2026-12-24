@@ -282,7 +282,7 @@ pub fn notify_badge_reload() {
 
 // ============ 诊断日志（TEMP/agkehub-badge.log） ============
 
-fn badge_log(msg: &str) {
+pub(crate) fn badge_log(msg: &str) {
     let line = format!(
         "[{}] {}\n",
         chrono::Local::now().format("%m-%d %H:%M:%S"),
@@ -307,7 +307,7 @@ fn panic_msg(e: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// 窗口过程安全包裹：panic 不得跨 FFI 边界（否则整个进程 abort = 闪退）
-fn guard<F>(hwnd: HWND, msg: u32, f: F) -> LRESULT
+pub(crate) fn guard<F>(hwnd: HWND, msg: u32, f: F) -> LRESULT
 where
     F: FnOnce() -> LRESULT,
 {
@@ -741,10 +741,9 @@ unsafe fn panel_wndproc_inner(
             LRESULT(0)
         }
         WM_CLOSE => {
-            if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
+            // state Box 与徽章共享（GWLP_USERDATA 同指针）：仅徽章侧 WM_CLOSE 负责释放。
+            // 面板在此 drop 会让徽章侧指针悬空（UAF → 闪退，面板 Alt+F4 即触发）
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -842,7 +841,7 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
 // ============ 面板绘制（图三排版） ============
 
 unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
-    badge_log("paint_panel 开始");
+    // paint 是高频路径（hover/定时器触发），不打日志避免诊断文件膨胀
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -1148,7 +1147,6 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     // 兜底：窗口比内容矮时裁剪提示（调试期用）
     let _ = (h, foot_h);
     EndPaint(hwnd, &ps);
-    badge_log("paint_panel 完成");
 }
 
 use crate::widget_native::fill;

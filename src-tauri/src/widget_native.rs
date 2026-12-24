@@ -809,6 +809,11 @@ unsafe fn save_position(hwnd: HWND, st: &WidgetState) {
 }
 
 unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // panic 不得跨 FFI 边界（否则整个进程 abort = 闪退），guard 包裹（与 tray_badge 同模式）
+    crate::tray_badge::guard(hwnd, msg, || unsafe { widget_wndproc_inner(hwnd, msg, wp, lp) })
+}
+
+unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
     match msg {
         WM_NCHITTEST => {

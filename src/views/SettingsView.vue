@@ -90,6 +90,22 @@ function defaultFor(key: string): string {
   return map[key] ?? "";
 }
 
+// —— 升级兼容：2.0.7 前这些项是自由输入，存量值可能不在下拉选项里 ——
+// 动态补一个「当前值 N」选项，避免下拉显示空白让用户误以为设置丢失
+const CONCURRENCY_OPTS = ["1", "3", "5", "10", "16", "32"];
+const TIMEOUT_OPTS = ["10", "30", "60", "120"];
+const RETRY_OPTS = ["1", "2", "3", "5"];
+const BADGE_REFRESH_OPTS = ["60", "300", "600", "1800"];
+
+function currentSetting(key: string): string {
+  return settingValue(key) || defaultFor(key);
+}
+
+function needsCurrentOption(key: string, opts: string[]): boolean {
+  const v = currentSetting(key);
+  return v !== "" && !opts.includes(v);
+}
+
 // —— 状态栏与插件开关（写 settings，后端联动即时生效） ——
 const pluginBusy = ref("");
 
@@ -347,9 +363,12 @@ async function openDataDir() {
           <label>最大并发数</label>
           <select
             class="input"
-            :value="settingValue('app.max_concurrency') || defaultFor('app.max_concurrency')"
+            :value="currentSetting('app.max_concurrency')"
             @change="(e: Event) => saveSetting('app.max_concurrency', (e.target as HTMLSelectElement).value)"
           >
+            <option v-if="needsCurrentOption('app.max_concurrency', CONCURRENCY_OPTS)" :value="currentSetting('app.max_concurrency')">
+              当前值：{{ currentSetting('app.max_concurrency') }}
+            </option>
             <option value="1">1</option>
             <option value="3">3（默认）</option>
             <option value="5">5</option>
@@ -362,9 +381,12 @@ async function openDataDir() {
           <label>请求超时</label>
           <select
             class="input"
-            :value="settingValue('app.timeout_seconds') || defaultFor('app.timeout_seconds')"
+            :value="currentSetting('app.timeout_seconds')"
             @change="(e: Event) => saveSetting('app.timeout_seconds', (e.target as HTMLSelectElement).value)"
           >
+            <option v-if="needsCurrentOption('app.timeout_seconds', TIMEOUT_OPTS)" :value="currentSetting('app.timeout_seconds')">
+              当前值：{{ currentSetting('app.timeout_seconds') }} 秒
+            </option>
             <option value="10">10 秒</option>
             <option value="30">30 秒（默认）</option>
             <option value="60">1 分钟</option>
@@ -375,9 +397,12 @@ async function openDataDir() {
           <label>失败重试次数</label>
           <select
             class="input"
-            :value="settingValue('app.retry_max_attempts') || defaultFor('app.retry_max_attempts')"
+            :value="currentSetting('app.retry_max_attempts')"
             @change="(e: Event) => saveSetting('app.retry_max_attempts', (e.target as HTMLSelectElement).value)"
           >
+            <option v-if="needsCurrentOption('app.retry_max_attempts', RETRY_OPTS)" :value="currentSetting('app.retry_max_attempts')">
+              当前值：{{ currentSetting('app.retry_max_attempts') }} 次
+            </option>
             <option value="1">1 次</option>
             <option value="2">2 次</option>
             <option value="3">3 次（默认）</option>
@@ -414,9 +439,12 @@ async function openDataDir() {
           <label>状态栏徽章自动刷新</label>
           <select
             class="input"
-            :value="settingValue('badge.refresh_secs') || defaultFor('badge.refresh_secs')"
+            :value="currentSetting('badge.refresh_secs')"
             @change="(e: Event) => saveSetting('badge.refresh_secs', (e.target as HTMLSelectElement).value)"
           >
+            <option v-if="needsCurrentOption('badge.refresh_secs', BADGE_REFRESH_OPTS)" :value="currentSetting('badge.refresh_secs')">
+              当前值：{{ currentSetting('badge.refresh_secs') }} 秒
+            </option>
             <option value="60">1 分钟</option>
             <option value="300">5 分钟（默认）</option>
             <option value="600">10 分钟</option>

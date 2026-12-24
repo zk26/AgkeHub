@@ -303,9 +303,10 @@ onMounted(async () => {  void load();
   height: auto;
   display: block;
 }
-/* 趋势图容器：悬浮提示的定位基准 */
+/* 趋势图容器：悬浮提示的定位基准；SVG 与图例不撑出横向滚动 */
 .chart-box {
   position: relative;
+  overflow-x: hidden;
 }
 .trend-tip {
   position: absolute;

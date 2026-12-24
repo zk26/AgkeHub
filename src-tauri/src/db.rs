@@ -310,12 +310,14 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT date(recorded_at, 'localtime') AS day, account_id, platform_id, available_credits
              FROM credit_history
-             WHERE recorded_at >= datetime('now', ?1) AND available_credits IS NOT NULL
+             WHERE date(recorded_at, 'localtime') >= date('now', 'localtime', ?1) AND available_credits IS NOT NULL
              GROUP BY day, account_id
              HAVING recorded_at = MAX(recorded_at)
              ORDER BY day ASC",
         )?;
-        let since = format!("-{days} days");
+        // day_list 从 today-(days-1) 开始，窗口按本地日期对齐（避免 RFC3339 与
+        // datetime 字典序比较产生的 +1 天偏移，导致窗口外一天的行混入）
+        let since = format!("-{} days", days - 1);
         let rows = stmt.query_map(params![since], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -1226,6 +1228,7 @@ mod tests {
             created_at: now_rfc3339(),
             updated_at: now_rfc3339(),
             last_verified_at: None,
+            sort_order: 0,
         };
         db.insert_account(&account).unwrap();
         let loaded = db.account_by_id(&id).unwrap().unwrap();

@@ -374,14 +374,16 @@ pub fn credit_trend(
         let mut sum = 0.0f64;
         let mut has = false;
         if let Some(entries) = entries {
-            let pos = day_list.iter().position(|d| d == day).unwrap();
-            for (aid, _, v) in entries {
-                let s = series_map
-                    .entry(aid)
-                    .or_insert_with(|| vec![None; day_list.len()]);
-                s[pos] = Some(*v);
-                sum += v;
-                has = true;
+            // day 即循环变量，position 理论上必命中；防御化避免任何日期错位时 panic 跨命令
+            if let Some(pos) = day_list.iter().position(|d| d == day) {
+                for (aid, _, v) in entries {
+                    let s = series_map
+                        .entry(aid)
+                        .or_insert_with(|| vec![None; day_list.len()]);
+                    s[pos] = Some(*v);
+                    sum += v;
+                    has = true;
+                }
             }
         }
         total.push(if has { Some(sum) } else { None });
