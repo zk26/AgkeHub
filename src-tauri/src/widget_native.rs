@@ -1305,6 +1305,10 @@ pub(crate) unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORRE
 }
 
 pub(crate) unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {
+    // 空字符串必须跳过：空 Vec 的 as_ptr() 是悬空指针，DrawTextW 会解引用导致进程崩溃（闪退）
+    if s.is_empty() {
+        return;
+    }
     let old = SelectObject(hdc, font.into());
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
