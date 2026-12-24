@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { invoke } from "@tauri-apps/api/core";
 import { onOauthCallback, onCheckinUpdated, accountAuthorizationCallback } from "./api";
-import { pushToast, showError, useToasts, bumpCheckin } from "./stores/ui";
+import { pushToast, showError, useToasts, bumpCheckin, setUpdateState, updateAvailable, updateLatestVersion } from "./stores/ui";
 import { useTheme } from "./stores/theme";
 import Illustration from "./components/Illustration.vue";
 import ConfirmHost from "./components/ConfirmHost.vue";
 
 const route = useRoute();
+const router = useRouter();
 const toasts = useToasts();
 const widgetPinned = ref(false);
 // 应用并恢复主题（body[data-theme]）
@@ -21,6 +22,28 @@ async function toggleWidget() {
     pushToast("success", msg.data);
   } catch (err) {
     showError(err, "小组件操作失败");
+  }
+}
+
+// —— 任务栏余额徽章（胶囊：圆环额度 + 活跃账号 logo，悬停显示详情面板）——
+const badgeOn = ref(false);
+
+async function loadBadgeStatus() {
+  try {
+    const res = await invoke<{ success: boolean; data: boolean }>("tray_badge_status");
+    badgeOn.value = res.data;
+  } catch {
+    badgeOn.value = false;
+  }
+}
+
+async function toggleBadge() {
+  try {
+    const msg = await invoke<{ success: boolean; data: string }>("tray_badge_toggle");
+    badgeOn.value = !badgeOn.value;
+    pushToast("success", msg.data);
+  } catch (err) {
+    showError(err, "任务栏徽章操作失败");
   }
 }
 
@@ -84,6 +107,7 @@ const unlisten = ref<(() => void) | null>(null);
 
 onMounted(async () => {
   void loadTraySummary();
+  void loadBadgeStatus();
   // OAuth 回调事件：由 Rust 本机监听线程发出
   const un = await onOauthCallback(async (payload) => {
     pushToast("info", "已收到平台授权回调，正在完成授权…");
@@ -107,7 +131,22 @@ onMounted(async () => {
     un();
     unCheckin();
   };
+  // 启动静默检查更新（3 秒后，失败不提示），有更新时版本号显示红点
+  setTimeout(async () => {
+    try {
+      const res = await invoke<{ success: boolean; data: { has_update: boolean; latest_version: string } }>("update_check");
+      setUpdateState(res.data.has_update ? res.data.latest_version : null);
+    } catch {
+      /* 静默失败 */
+    }
+  }, 3000);
 });
+
+/** 点击侧栏版本号 → 跳关于页检查更新 */
+function goAbout() {
+  if (route.path === "/about") return;
+  void router.push("/about");
+}
 
 onUnmounted(() => {
   unlisten.value?.();
@@ -140,7 +179,13 @@ void invoke;
       <div class="sidebar-illus">
         <Illustration compact />
       </div>
-      <div class="sidebar-footer">多平台 AI 账号管理中心<br />v2.0.4</div>
+      <!-- 版本号：点击跳关于页检查更新，有更新时显示红点；标题与版本号同一行 -->
+      <button class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : '点击查看关于页'" @click="goAbout">
+        <span class="footer-title">多平台 AI 账号管理中心</span>
+        <span class="ver-chip" :class="{ 'has-update': updateAvailable }">
+          {{ updateAvailable ? `v${updateLatestVersion}` : "v2.0.5" }}
+        </span>
+      </button>
     </aside>
 
     <div class="main-area">
@@ -152,6 +197,9 @@ void invoke;
         <div style="margin-left: auto; display: flex; gap: 8px">
           <button class="btn" @click="toggleTraySummary">
             ◔ {{ traySummary ? "关闭状态栏显示" : "启动状态栏显示" }}
+          </button>
+          <button class="btn" @click="toggleBadge">
+            ◍ {{ badgeOn ? "关闭任务栏徽章" : "启动任务栏徽章" }}
           </button>
           <button class="btn" @click="toggleWidget">
             ◫ {{ widgetPinned ? "关闭桌面小组件" : "固定余额到桌面" }}

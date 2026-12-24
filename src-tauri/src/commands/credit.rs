@@ -2,8 +2,7 @@
 
 use crate::adapters::PlatformAdapter;
 use crate::commands::get_account;
-use crate::error::{AgError, AgResult};
-use crate::models::*;
+use crate::error::{AgError, AgResult};use crate::models::*;
 use crate::services::logger;
 use crate::state::AppState;
 use serde::Serialize;
@@ -161,8 +160,49 @@ pub(crate) async fn run_batch_refresh(
     }
     let mut items: Vec<CreditRefreshItem> = Vec::new();
     let mut receivers = Vec::new();
+    let today_day = chrono::Datelike::day(&chrono::Local::now()) as i64;
 
     for account in &accounts {
+        // 账号级查询频率配置（优先级高于全局）：
+        // never → 跳过；monthly + 余量已用尽 + 未强制 → 重置日前跳过，避免无效反复查询
+        if let Some(cfg) = query_config_of(svc, &account.id) {
+            if cfg.mode == "never" {
+                items.push(CreditRefreshItem {
+                    account_id: account.id.clone(),
+                    task_id: None,
+                    ok: false,
+                    credit: None,
+                    error_code: Some("QUERY_DISABLED".to_string()),
+                    error_message: Some("该账号已设置为不查询".to_string()),
+                });
+                continue;
+            }
+            if cfg.mode == "monthly" && !cfg.force {
+                let exhausted = svc
+                    .db
+                    .credit_by_account(&account.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.available_credits)
+                    .map(|a| a <= 0.0)
+                    .unwrap_or(false);
+                let reset_day = cfg.reset_day.unwrap_or(1).clamp(1, 31);
+                if exhausted && today_day >= reset_day {
+                    items.push(CreditRefreshItem {
+                        account_id: account.id.clone(),
+                        task_id: None,
+                        ok: false,
+                        credit: None,
+                        error_code: Some("MONTHLY_EXHAUSTED".to_string()),
+                        error_message: Some(format!(
+                            "本月额度已用尽，等 {} 日重置后自动恢复查询",
+                            reset_day
+                        )),
+                    });
+                    continue;
+                }
+            }
+        }
         let adapter = registry.get(&account.platform_id)?;
         if !adapter.capabilities().credit_balance {
             // 不支持的平台不产生任务，直接记录独立失败结果
@@ -496,4 +536,78 @@ fn window_delta(
     } else {
         None
     }
+}
+
+// ============ 账号级查询频率配置（优先级高于全局刷新） ============
+
+/// 单账号查询配置：跟随全局 / 不查询 / 每月额度模式（重置日后自动恢复）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", default)]
+pub struct QueryConfig {
+    /// global | never | monthly
+    pub mode: String,
+    /// monthly 模式的每月重置日（1-31）
+    pub reset_day: Option<i64>,
+    /// 余量已用尽时仍强制查询（用户外部获得额度时开启）
+    pub force: bool,
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self { mode: "global".to_string(), reset_day: None, force: false }
+    }
+}
+
+fn config_key(account_id: &str) -> String {
+    format!("credit.query:{account_id}")
+}
+
+fn query_config_of(svc: &Arc<crate::services::Services>, account_id: &str) -> Option<QueryConfig> {
+    let raw = svc.db.get_setting(&config_key(account_id))?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 读取账号查询频率配置（无配置返回默认值）
+#[tauri::command]
+pub fn credit_query_config_get(
+    state: State<'_, crate::state::AppState>,
+    account_id: String,
+) -> AgResult<crate::models::ApiResponse<QueryConfig>> {
+    let cfg = query_config_of(&state.services, &account_id).unwrap_or_default();
+    Ok(crate::models::ApiResponse::ok(cfg))
+}
+
+/// 保存账号查询频率配置（mode=global 时清空该键，回到跟随全局）
+#[tauri::command]
+pub fn credit_query_config_set(
+    state: State<'_, crate::state::AppState>,
+    account_id: String,
+    cfg: QueryConfig,
+) -> AgResult<crate::models::ApiResponse<String>> {
+    if !matches!(cfg.mode.as_str(), "global" | "never" | "monthly") {
+        return Err(AgError::validation("mode 仅允许 global / never / monthly"));
+    }
+    if cfg.mode == "monthly" {
+        let d = cfg.reset_day.unwrap_or(1);
+        if !(1..=31).contains(&d) {
+            return Err(AgError::validation("重置日范围为 1-31"));
+        }
+    }
+    if cfg.mode == "global" {
+        state.services.db.delete_setting(&config_key(&account_id))?;
+    } else {
+        state
+            .services
+            .db
+            .set_setting(&config_key(&account_id), &serde_json::to_string(&cfg)?)?;
+    }
+    crate::services::logger::log_event(
+        &state.services,
+        "info",
+        "settings",
+        &format!("账号 {account_id} 查询频率已更新：{}", cfg.mode),
+        None,
+        Some(&account_id),
+    );
+    Ok(crate::models::ApiResponse::ok("查询频率已保存".to_string()))
 }

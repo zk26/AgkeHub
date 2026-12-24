@@ -35,6 +35,7 @@ function toggleSelect(id: string, on: boolean) {
   else selected.value.delete(id);
   // 触发响应式更新
   selected.value = new Set(selected.value);
+  persistSelection();
 }
 const selectedCount = computed(() => selected.value.size);
 
@@ -58,11 +59,32 @@ async function load() {
     const [a, s] = await Promise.all([accountList({ enabled: true }), checkinGetAllStatus()]);
     accounts.value = a;
     statuses.value = s;
-    selected.value = new Set(a.map((x) => x.id));
+    // 恢复用户勾选（与当前账号取交集；首次使用默认全选）
+    let saved: string[] | null = null;
+    try {
+      const raw = localStorage.getItem("checkin.selected_ids");
+      saved = raw ? (JSON.parse(raw) as string[]) : null;
+    } catch {
+      saved = null;
+    }
+    if (saved && Array.isArray(saved) && saved.length > 0) {
+      selected.value = new Set(a.filter((x) => saved.includes(x.id)).map((x) => x.id));
+    } else {
+      selected.value = new Set(a.map((x) => x.id));
+    }
   } catch (err) {
     showError(err, "加载签到状态失败");
   } finally {
     loading.value = false;
+  }
+}
+
+/** 勾选变化持久化，下次进入页面记住 */
+function persistSelection() {
+  try {
+    localStorage.setItem("checkin.selected_ids", JSON.stringify([...selected.value]));
+  } catch {
+    /* 存储失败不影响使用 */
   }
 }
 onMounted(load);

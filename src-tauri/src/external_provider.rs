@@ -18,6 +18,8 @@ pub struct ProviderInfo {
     pub name: &'static str,
     pub key_hint: &'static str,
     pub currency: &'static str,
+    /// 是否支持 API Key 自动查询余额；false 时条目创建为手动记账
+    pub api_query: bool,
 }
 
 pub const PROVIDERS: &[ProviderInfo] = &[
@@ -26,24 +28,57 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         name: "DeepSeek",
         key_hint: "sk-…（DeepSeek 开放平台 API Key）",
         currency: "CNY",
+        api_query: true,
     },
     ProviderInfo {
         id: "moonshot",
         name: "Moonshot / Kimi",
         key_hint: "sk-…（Moonshot 开放平台 API Key）",
         currency: "CNY",
+        api_query: true,
     },
     ProviderInfo {
         id: "siliconflow",
         name: "SiliconFlow 硅基流动",
         key_hint: "sk-…（硅基流动 API Key）",
         currency: "CNY",
+        api_query: true,
     },
     ProviderInfo {
         id: "openai",
         name: "OpenAI",
         key_hint: "sk-…（OpenAI API Key，需具备 billing 读取权限）",
         currency: "USD",
+        api_query: true,
+    },
+    // 以下平台暂无公开确认的余额查询 API，按项目铁律不猜测接口，先支持手动记账
+    ProviderInfo {
+        id: "zhipu",
+        name: "智谱 GLM",
+        key_hint: "手动记账（智谱暂无公开余额查询接口）",
+        currency: "CNY",
+        api_query: false,
+    },
+    ProviderInfo {
+        id: "doubao",
+        name: "豆包 / 火山方舟",
+        key_hint: "手动记账（火山方舟暂无公开余额查询接口）",
+        currency: "CNY",
+        api_query: false,
+    },
+    ProviderInfo {
+        id: "mimo",
+        name: "MiMo / 小米",
+        key_hint: "手动记账（MiMo 暂无公开余额查询接口）",
+        currency: "CNY",
+        api_query: false,
+    },
+    ProviderInfo {
+        id: "custom",
+        name: "自定义（OpenAI 兼容）",
+        key_hint: "API Key，并填写兼容接口地址（如 https://api.example.com）",
+        currency: "CNY",
+        api_query: true,
     },
 ];
 
@@ -94,11 +129,12 @@ fn parse_f64(v: Option<&Value>) -> Option<f64> {
     })
 }
 
-/// 查询指定平台的余额，返回 (余额, 币种)
+/// 查询指定平台的余额，返回 (余额, 币种)；custom 需要用户配置的兼容接口地址
 pub async fn query_balance(
     svc: &Services,
     provider_id: &str,
     api_key: &str,
+    base_url: Option<&str>,
 ) -> AgResult<(f64, String)> {
     match provider_id {
         // {"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00",...}]}
@@ -173,6 +209,34 @@ pub async fn query_balance(
                 .map(|c| c / 100.0)
                 .unwrap_or(0.0);
             Ok((hard_limit - used, "USD".to_string()))
+        }
+        // 自定义：OpenAI/DeepSeek 兼容中转站普遍支持 GET {base}/user/balance
+        // {"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00"}]}
+        "custom" => {
+            let base = base_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://")))
+                .ok_or_else(|| {
+                    AgError::validation("自定义平台请在编辑中填写兼容接口地址（http/https）")
+                })?;
+            let url = format!("{base}/user/balance");
+            let v = get_json(svc, &url, api_key, provider_id).await?;
+            let info = v
+                .get("balance_infos")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .ok_or_else(|| {
+                    AgError::new(ErrorCode::InvalidResponse, "响应缺少 balance_infos（非 DeepSeek 兼容格式），可改用手动记账")
+                })?;
+            let balance = parse_f64(info.get("total_balance")).ok_or_else(|| {
+                AgError::new(ErrorCode::InvalidResponse, "响应缺少 total_balance")
+            })?;
+            let currency = info
+                .get("currency")
+                .and_then(|c| c.as_str())
+                .unwrap_or("CNY")
+                .to_string();
+            Ok((balance, currency))
         }
         other => Err(AgError::validation(format!("未知的内置平台：{other}"))),
     }

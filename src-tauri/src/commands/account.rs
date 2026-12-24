@@ -41,6 +41,7 @@ pub fn account_add(
         created_at: now.clone(),
         updated_at: now,
         last_verified_at: None,
+        sort_order: 0,
     };
     state.services.db.insert_account(&account)?;
     logger::log_event(
@@ -64,6 +65,16 @@ pub fn account_list(
         .db
         .list_accounts(&filter.unwrap_or_default())?;
     Ok(ApiResponse::ok(accounts))
+}
+
+/// 拖拽排序持久化：按前端给定的顺序写 sort_order
+#[tauri::command]
+pub fn account_reorder(
+    state: State<'_, AppState>,
+    account_ids: Vec<String>,
+) -> AgResult<ApiResponse<String>> {
+    state.services.db.set_account_orders(&account_ids)?;
+    Ok(ApiResponse::ok("排序已保存".to_string()))
 }
 
 #[tauri::command]
@@ -236,6 +247,7 @@ pub async fn account_import_desktop(
             created_at: now.clone(),
             updated_at: now,
             last_verified_at: None,
+            sort_order: 0,
         };
         // 先入库占位（Pending），否则 apply_credentials 内部的状态更新会因账号不存在而失败
         if let Err(e) = state.services.db.insert_account(&account) {

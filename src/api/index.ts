@@ -141,6 +141,9 @@ export const accountUpdate = (input: {
 export const accountDelete = (accountId: string, keepHistory?: boolean) =>
   call<string>("account_delete", { account_id: accountId, keep_history: keepHistory ?? null });
 
+export const accountReorder = (accountIds: string[]) =>
+  call<string>("account_reorder", { account_ids: accountIds });
+
 export const accountValidate = (accountId: string) =>
   call<string>("account_validate", { account_id: accountId });
 
@@ -208,6 +211,19 @@ export const creditStatistics = () => call<CreditStatistics>("credit_statistics"
 
 export const creditTrend = (days?: number) =>
   call<CreditTrend>("credit_trend", { days: days ?? 14 });
+
+// 账号级查询频率（优先级高于全局刷新）
+export interface CreditQueryConfig {
+  mode: "global" | "never" | "monthly";
+  reset_day: number | null;
+  force: boolean;
+}
+
+export const creditQueryConfigGet = (accountId: string) =>
+  call<CreditQueryConfig>("credit_query_config_get", { account_id: accountId });
+
+export const creditQueryConfigSet = (accountId: string, cfg: CreditQueryConfig) =>
+  call<string>("credit_query_config_set", { account_id: accountId, cfg });
 
 // ============ 签到 ============
 export const checkinGetStatus = (accountId: string) =>
@@ -364,6 +380,18 @@ export function onCheckinUpdated(handler: () => void): Promise<UnlistenFn> {
   return listen("checkin://updated", () => handler());
 }
 
+/** 软件内更新下载进度（percent 0-100） */
+export function onUpdateProgress(
+  handler: (p: { downloaded: number; total: number; percent: number }) => void,
+): Promise<UnlistenFn> {
+  return listen("update://progress", (event) =>
+    handler(event.payload as { downloaded: number; total: number; percent: number }),
+  );
+}
+
+export const updateDownloadAndInstall = () =>
+  call<string>("update_download_and_install");
+
 // ============ 其他 AI 工具余额 ============
 export const externalProviders = () => call<ExternalProvider[]>("external_providers");
 
@@ -375,7 +403,8 @@ export const externalEntryAdd = (input: {
   currency?: string | null;
   note?: string | null;
   api_key?: string | null;
-}) => call<ExternalEntryView>("external_entry_add", input);
+  base_url?: string | null;
+}) => call<ExternalEntryView>("external_entry_add", { input });
 
 export const externalEntryUpdate = (input: {
   entry_id: string;

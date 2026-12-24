@@ -160,6 +160,70 @@ body {
   color: var(--text-2);
   font-size: 12px;
   text-align: center;
+  /* 可点击版本号：button 重置 */
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+  width: 100%;
+  /* 标题与版本号同一排 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.sidebar-footer .footer-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 版本号小徽标：有更新时右上角红点 */
+.ver-chip {
+  position: relative;
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--bg-2, rgba(0, 0, 0, 0.06));
+}
+
+.ver-chip.has-update {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ver-chip.has-update::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: ver-dot-pulse 1.6s ease-in-out infinite;
+}
+
+/* 设置页复选框行 */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+.check-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
+@keyframes ver-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .main-area {

@@ -57,6 +57,9 @@ pub struct Account {
     pub created_at: String,
     pub updated_at: String,
     pub last_verified_at: Option<String>,
+    /// 手动排序号（拖拽排序持久化；新账号 = MAX+1）
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 /// 账号列表过滤条件
@@ -481,6 +484,9 @@ pub struct ExternalEntryNew {
     pub note: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// 自定义平台的 OpenAI 兼容接口地址（存凭据库，不进 DB）
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 /// 余额快照记录：source = api_query / manual_edit / transaction

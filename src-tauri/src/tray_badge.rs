@@ -1,0 +1,1073 @@
+//! 任务栏余额徽章 + 悬停详情面板（原生 Win32，无 WebView）
+//!
+//! - 徽章：胶囊小窗贴在任务栏上（图二）：圆环 = 当前账号额度百分比，圆心画活跃账号平台 logo，右侧「余额 · 百分比」
+//! - 悬停徽章显示详情面板（图三排版）：标题栏 + 大圆环 + 三行进度卡 + 账号列表 + 底部查看详情
+//! - 活跃账号识别：每 5 分钟强制刷新一轮积分，对比各账号最近两次快照，变化最大者视为正在使用
+//!
+//! 与 widget_native.rs 共享 GDI 基建（theme_palette/LogoBitmap/round_fill/text 等）。
+
+use crate::error::{AgError, AgResult};
+use crate::models::AccountFilter;
+use crate::state::AppState;
+use crate::widget_native::{
+    clamp_to_work_area, decode_bg_png, decode_logo, logo_key, make_font, platform_logos, round_button,
+    round_fill, scale, text, theme_palette, LogoBitmap, WidgetTheme, BLACK, WHITE,
+};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    Ellipse, EndPaint, InvalidateRect, SelectObject, SetBkMode, AlphaBlend, AC_SRC_OVER,
+    AC_SRC_ALPHA, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DRAW_TEXT_FORMAT, FW_BOLD, FW_NORMAL, HDC, HFONT, HPEN,
+    MONITORINFO, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
+    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+static BADGE_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+const TIMER_RELOAD: usize = 1; // 30s 读 DB 快照
+const TIMER_REFRESH: usize = 2; // 60s tick：距上次刷新超过配置间隔（badge.refresh_secs）才强制刷新
+const TIMER_HIDE_PANEL: usize = 3; // 悬停离开延迟
+const WM_BADGE_RELOAD: u32 = WM_APP + 11;
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+
+const ENABLE_KEY: &str = "tray_badge.enabled";
+const ACTIVE_KEY: &str = "tray_badge.active_account";
+const REFRESHED_KEY: &str = "tray_badge.last_refresh";
+/// 上次强制刷新的 unix 时间戳（间隔判断用）
+const REFRESHED_AT_KEY: &str = "tray_badge.last_refresh_at";
+
+const BADGE_W: i32 = 148;
+const BADGE_H: i32 = 34;
+const PANEL_W: i32 = 430;
+const PANEL_H: i32 = 560;
+
+// 面板固定深色玻璃配色（图三）
+fn dark_theme() -> WidgetTheme {
+    WidgetTheme {
+        bg: COLORREF(0x1C1420),     // 深蓝紫底（BBGGRR）
+        panel: COLORREF(0x2A1F33),
+        accent: COLORREF(0xD07FFF), // 紫
+        text: WHITE,
+        sub: COLORREF(0x98A0B0),
+        border: COLORREF(0x3C3248),
+        btn: COLORREF(0x3A2E48),
+        light: false,
+    }
+}
+
+/// 面板进度条青色（图三）
+const CYAN: COLORREF = COLORREF(0x30D8F0);
+
+/// 账号行数据
+struct BadgeRow {
+    id: String,
+    name: String,
+    platform_id: String,
+    available: Option<f64>,
+    total: Option<f64>,
+    unit: String,
+    /// 今日签到：true=已签，false=未签/未知，None=平台不支持
+    checked: Option<bool>,
+}
+
+struct BadgeState {
+    app: AppHandle,
+    svc: Arc<crate::services::Services>,
+    dpi: u32,
+    font_big: HFONT,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_small: HFONT,
+    logo: Option<LogoBitmap>,
+    rows: Vec<BadgeRow>,
+    active_id: String,
+    updated: String,
+    hover: bool,
+    /// 面板内悬停的账号行（命中区）
+    row_rects: Vec<(String, RECT)>,
+    btn_refresh: RECT,
+    btn_detail: RECT,
+    busy: bool,
+}
+
+impl Drop for BadgeState {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [&self.font_big, &self.font_title, &self.font_body, &self.font_small] {
+                let _ = DeleteObject((*f).into());
+            }
+        }
+    }
+}
+
+impl BadgeState {
+    unsafe fn rebuild_fonts(&mut self) {
+        self.font_big = make_font(self.dpi, 24, true);
+        self.font_title = make_font(self.dpi, 14, true);
+        self.font_body = make_font(self.dpi, 12, false);
+        self.font_small = make_font(self.dpi, 11, false);
+    }
+}
+
+/// 从 DB 快照加载账号 + 余额；同时做活跃账号对比检测
+fn reload(st: &mut BadgeState) {
+    let mut filter = AccountFilter::default();
+    filter.enabled = Some(true);
+    let accounts = st.svc.db.list_accounts(&filter).unwrap_or_default();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut rows = Vec::new();
+    let mut deltas: Vec<(String, f64)> = Vec::new();
+    for a in accounts {
+        let (avail, total, unit) = st
+            .svc
+            .db
+            .credit_by_account(&a.id)
+            .ok()
+            .flatten()
+            .map(|c| (c.available_credits, c.total_credits, c.unit))
+            .unwrap_or((None, None, "credits".to_string()));
+        let checked = st
+            .svc
+            .db
+            .checkin_record(&a.id, &today)
+            .ok()
+            .flatten()
+            .map(|r| r.status == "success");
+        // 活跃对比：最近两次快照差值
+        if let Ok((items, _total)) = st.svc.db.list_credit_history(&a.id, None, None, 1, 2) {
+            if items.len() == 2 {
+                let n = items[0].available_credits.unwrap_or(0.0);
+                let p = items[1].available_credits.unwrap_or(0.0);
+                deltas.push((a.id.clone(), (n - p).abs()));
+            }
+        }
+        rows.push(BadgeRow {
+            id: a.id.clone(),
+            name: a.account_name.clone(),
+            platform_id: a.platform_id.clone(),
+            available: avail,
+            total,
+            unit,
+            checked,
+        });
+    }
+    // 变化最大者 → 活跃账号（>0.01 才算有变化）
+    deltas.sort_by(|x, y| y.1.total_cmp(&x.1));
+    if let Some((id, d)) = deltas.first() {
+        if *d > 0.01 {
+            let _ = st.svc.db.set_setting(ACTIVE_KEY, id);
+        }
+    }
+    let active = st
+        .svc
+        .db
+        .get_setting(ACTIVE_KEY)
+        .filter(|id| rows.iter().any(|r| r.id == *id))
+        .or_else(|| rows.first().map(|r| r.id.clone()))
+        .unwrap_or_default();
+    st.active_id = active;
+    st.rows = rows;
+    st.updated = st
+        .svc
+        .db
+        .get_setting(REFRESHED_KEY)
+        .unwrap_or_else(|| "--:--".to_string());
+}
+
+fn active_row<'a>(st: &'a BadgeState) -> Option<&'a BadgeRow> {
+    st.rows.iter().find(|r| r.id == st.active_id)
+}
+
+fn percent_of(r: &BadgeRow) -> i64 {
+    match (r.available, r.total) {
+        (Some(a), Some(t)) if t > 0.0 => ((a / t).clamp(0.0, 1.0) * 100.0).round() as i64,
+        _ => 0,
+    }
+}
+
+fn balance_text(r: &BadgeRow) -> String {
+    let v = r.available.unwrap_or(0.0);
+    let s = if v.abs() >= 10000.0 {
+        format!("{:.1}k", v / 1000.0)
+    } else if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{:.2}", v)
+    };
+    match r.unit.as_str() {
+        "CNY" => format!("¥{s}"),
+        "USD" => format!("${s}"),
+        _ => s,
+    }
+}
+
+// ============ 开关与通知 ============
+
+pub fn badge_enabled() -> bool {
+    // 由调用方持有 svc 时直接读 DB；这里提供 static 快速判断
+    BADGE_HWND.load(Ordering::Relaxed) != 0
+}
+
+/// 设置页开关：切换任务栏徽章
+pub fn toggle_badge_impl(app: &AppHandle) -> AgResult<String> {
+    let hwnd = BADGE_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        return Ok("任务栏余额徽章已关闭".to_string());
+    }
+    let svc = {
+        let st = app.state::<AppState>();
+        st.services.clone()
+    };
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name("agkehub-badge".into())
+        .spawn(move || unsafe { badge_thread(handle, svc) })
+        .map_err(|e| AgError::internal(format!("启动任务栏徽章失败：{e}")))?;
+    Ok("任务栏余额徽章已开启".to_string())
+}
+
+/// 设置变化（活跃账号切换等）后通知徽章重读
+pub fn notify_badge_reload() {
+    let hwnd = BADGE_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_BADGE_RELOAD,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+// ============ 窗口线程 ============
+
+unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
+    let Ok(hinstance) = GetModuleHandleW(None) else { return };
+    let hinstance = hinstance.into();
+
+    let badge_class = HSTRING::from("AgkeHubBadgeClass");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(badge_wndproc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(badge_class.as_ptr()),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return;
+    }
+    let panel_class = HSTRING::from("AgkeHubBadgePanelClass");
+    let wc2 = WNDCLASSW {
+        lpfnWndProc: Some(panel_wndproc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(panel_class.as_ptr()),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc2) == 0 {
+        return;
+    }
+
+    let state = Box::new(BadgeState {
+        app: app.clone(),
+        svc,
+        dpi: 96,
+        font_big: make_font(96, 24, true),
+        font_title: make_font(96, 14, true),
+        font_body: make_font(96, 12, false),
+        font_small: make_font(96, 11, false),
+        logo: decode_logo(),
+        rows: Vec::new(),
+        active_id: String::new(),
+        updated: "--:--".into(),
+        hover: false,
+        row_rects: Vec::new(),
+        btn_refresh: Default::default(),
+        btn_detail: Default::default(),
+        busy: false,
+    });
+
+    // 位置：主屏右下角、任务栏上（不遮系统托盘按钮区）
+    let mut wa = RECT::default();
+    let _ = SystemParametersInfoW(
+        windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
+        0,
+        Some(&mut wa as *mut RECT as *mut _),
+        Default::default(),
+    );
+    let w0 = scale(BADGE_W, 96);
+    let h0 = scale(BADGE_H, 96);
+    let x = wa.right - w0 - 8;
+    let y = wa.bottom + 2;
+
+    let title = HSTRING::from("AgkeHub 余额徽章");
+    let hwnd = match CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        PCWSTR(badge_class.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WS_POPUP,
+        x,
+        y,
+        w0,
+        h0,
+        None,
+        None,
+        Some(hinstance),
+        None,
+    ) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &DWMWCP_ROUND as *const _ as *const _,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+
+    // 悬停详情面板（先隐藏）
+    let pw = scale(PANEL_W, 96);
+    let ph = scale(PANEL_H, 96);
+    let px = x + w0 - pw;
+    let py = y - ph - 8;
+    let panel_title = HSTRING::from("AgkeHub 余额面板");
+    let panel = match CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        PCWSTR(panel_class.as_ptr()),
+        PCWSTR(panel_title.as_ptr()),
+        WS_POPUP,
+        px.max(4),
+        py.max(4),
+        pw,
+        ph,
+        None,
+        None,
+        Some(hinstance),
+        None,
+    ) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let _ = SetLayeredWindowAttributes(panel, COLORREF(0), 246, LWA_ALPHA);
+    let _ = DwmSetWindowAttribute(
+        panel,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &DWMWCP_ROUND as *const _ as *const _,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+    // 面板共享同一份 state
+    let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    SetWindowLongPtrW(panel, GWLP_USERDATA, st_ptr);
+    PANEL_HWND.store(panel.0 as isize, Ordering::Relaxed);
+
+    let _ = SetTimer(Some(hwnd), TIMER_RELOAD, 30_000, None);
+    let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 60_000, None);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    BADGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    // 首次立即刷新一轮积分（徽章刚开启，保证数据新鲜 + 确定活跃账号）
+    spawn_refresh(app.clone(), hwnd.0 as isize);
+
+    let mut msg = Default::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    BADGE_HWND.store(0, Ordering::Relaxed);
+    PANEL_HWND.store(0, Ordering::Relaxed);
+}
+
+/// 强制刷新一轮积分（复用批量链路），完成后通知重载；同时记录刷新时间
+unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) {
+    tauri::async_runtime::spawn(async move {
+        let st = app.state::<AppState>();
+        let svc = st.services.clone();
+        let mut filter = AccountFilter::default();
+        filter.enabled = Some(true);
+        let accounts = svc.db.list_accounts(&filter).unwrap_or_default();
+        let _ = crate::commands::credit::run_batch_refresh(&svc, &st.registry, accounts, None).await;
+        let now = chrono::Local::now();
+        let _ = svc.db.set_setting(REFRESHED_KEY, &now.format("%H:%M:%S").to_string());
+        let _ = svc.db.set_setting(REFRESHED_AT_KEY, &now.timestamp().to_string());
+        drop(st);
+        let _ = PostMessageW(
+            Some(HWND(badge_hwnd as *mut _)),
+            WM_BADGE_RELOAD,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    });
+}
+
+// ============ 徽章窗口过程 ============
+
+unsafe extern "system" fn badge_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BadgeState;
+    match msg {
+        WM_PAINT => {
+            if !ptr.is_null() {
+                paint_badge(hwnd, &mut *ptr);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(0),
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if !st.hover {
+                    st.hover = true;
+                    // 显示面板
+                    let panel = PANEL_HWND.load(Ordering::Relaxed);
+                    if panel != 0 {
+                        reload(st);
+                        let _ = InvalidateRect(Some(HWND(panel as *mut _)), None, false);
+                        let _ = ShowWindow(HWND(panel as *mut _), SW_SHOW);
+                        let _ = SetWindowPos(
+                            HWND(panel as *mut _),
+                            Some(HWND_TOPMOST),
+                            0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                track_leave(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => match wp.0 {
+            t if t == TIMER_RELOAD as usize => {
+                if !ptr.is_null() {
+                    reload(&mut *ptr);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            t if t == TIMER_REFRESH as usize => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    // 距上次强制刷新超过配置间隔（默认 300s，范围 60-3600）才刷新一轮
+                    let interval = st
+                        .svc
+                        .db
+                        .get_setting("badge.refresh_secs")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|n| n.clamp(60, 3600))
+                        .unwrap_or(300);
+                    let last: Option<i64> = st
+                        .svc
+                        .db
+                        .get_setting(REFRESHED_AT_KEY)
+                        .and_then(|s| s.parse().ok());
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let due = match last {
+                        Some(t) => now_ts - t >= interval as i64,
+                        None => true,
+                    };
+                    if due {
+                        spawn_refresh(st.app.clone(), hwnd.0 as isize);
+                    }
+                }
+                LRESULT(0)
+            }
+            t if t == TIMER_HIDE_PANEL as usize => {
+                let _ = KillTimer(Some(hwnd), TIMER_HIDE_PANEL);
+                let panel = PANEL_HWND.load(Ordering::Relaxed);
+                if panel != 0 {
+                    // 面板内鼠标仍悬停则不隐藏
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let mut pr = RECT::default();
+                    let inside = if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                        HWND(panel as *mut _),
+                        &mut pr,
+                    )
+                    .is_ok()
+                    {
+                        pt.x >= pr.left && pt.x <= pr.right && pt.y >= pr.top && pt.y <= pr.bottom
+                    } else {
+                        false
+                    };
+                    if !inside {
+                        let _ = ShowWindow(HWND(panel as *mut _), SW_HIDE);
+                        if !ptr.is_null() {
+                            (*ptr).hover = false;
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            _ => LRESULT(0),
+        },
+        WM_BADGE_RELOAD => {
+            if !ptr.is_null() {
+                reload(&mut *ptr);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let panel = PANEL_HWND.load(Ordering::Relaxed);
+                if panel != 0 {
+                    let _ = InvalidateRect(Some(HWND(panel as *mut _)), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            SetCursor(Some(LoadCursorW(None, IDC_HAND).unwrap_or_default()));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                crate::commands::widget::show_main(&(*ptr).app);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let panel = PANEL_HWND.load(Ordering::Relaxed);
+            if panel != 0 {
+                let _ = DestroyWindow(HWND(panel as *mut _));
+            }
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn track_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = TrackMouseEvent(&mut tme);
+}
+
+// ============ 面板窗口过程 ============
+
+unsafe extern "system" fn panel_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BadgeState;
+    match msg {
+        WM_PAINT => {
+            if !ptr.is_null() {
+                paint_panel(hwnd, &mut *ptr);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(0),
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                // 鼠标进入面板：取消徽章上的隐藏计时
+                let badge = BADGE_HWND.load(Ordering::Relaxed);
+                if badge != 0 {
+                    let _ = KillTimer(Some(HWND(badge as *mut _)), TIMER_HIDE_PANEL);
+                }
+                track_leave(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            SetCursor(Some(LoadCursorW(None, IDC_HAND).unwrap_or_default()));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut cp = pt;
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut cp);
+                // 命中账号行 → 切换活跃账号
+                for (id, r) in st.row_rects.iter() {
+                    if cp.x >= r.left && cp.x <= r.right && cp.y >= r.top && cp.y <= r.bottom {
+                        if *id != st.active_id {
+                            let _ = st.svc.db.set_setting(ACTIVE_KEY, id);
+                            st.active_id = id.clone();
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            let badge = BADGE_HWND.load(Ordering::Relaxed);
+                            if badge != 0 {
+                                let _ = InvalidateRect(Some(HWND(badge as *mut _)), None, false);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                // 刷新按钮
+                if cp.x >= st.btn_refresh.left && cp.x <= st.btn_refresh.right
+                    && cp.y >= st.btn_refresh.top && cp.y <= st.btn_refresh.bottom
+                {
+                    st.busy = true;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let app = st.app.clone();
+                    let badge = BADGE_HWND.load(Ordering::Relaxed);
+                    spawn_refresh(app, badge);
+                    return LRESULT(0);
+                }
+                // 查看详情
+                if cp.x >= st.btn_detail.left && cp.x <= st.btn_detail.right
+                    && cp.y >= st.btn_detail.top && cp.y <= st.btn_detail.bottom
+                {
+                    crate::commands::widget::show_main(&st.app);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let badge = BADGE_HWND.load(Ordering::Relaxed);
+                    if badge != 0 {
+                        (*(GetWindowLongPtrW(HWND(badge as *mut _), GWLP_USERDATA) as *mut BadgeState)).hover = false;
+                    }
+                    return LRESULT(0);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ============ 徽章绘制 ============
+
+unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+    let th = dark_theme();
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+
+    // 胶囊底
+    round_fill(hdc, &rc, h / 2 - 1, COLORREF(0x201A28), th.border);
+
+    // 圆环（左端）
+    let r_ring = scale(12, st.dpi);
+    let cx = rc.left + scale(20, st.dpi);
+    let cy = rc.top + h / 2;
+    let active = active_row(st);
+    let pct = active.map(percent_of).unwrap_or(0);
+    // 底环
+    let pen_bg = CreatePen(PS_SOLID, scale(3, st.dpi), COLORREF(0x4A4058));
+    let old_pen = SelectObject(hdc, pen_bg.into());
+    let _ = Ellipse(hdc, cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring);
+    // 进度弧（12 点起，顺时针 pct%）
+    if pct > 0 {
+        let pen = CreatePen(PS_SOLID, scale(3, st.dpi), th.accent);
+        SelectObject(hdc, pen.into());
+        let use_f64 = |deg: f64| {
+            let rad = deg * std::f64::consts::PI / 180.0;
+            (
+                cx as f64 + r_ring as f64 * rad.cos(),
+                cy as f64 - r_ring as f64 * rad.sin(),
+            )
+        };
+        let end_deg = -90.0 + 360.0 * (pct.min(100) as f64) / 100.0;
+        let (sx, sy) = use_f64(-90.0);
+        let (ex, ey) = use_f64(end_deg);
+        let _ = windows::Win32::Graphics::Gdi::Arc(
+            hdc,
+            cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring,
+            sx as i32, sy as i32, ex as i32, ey as i32,
+        );
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(pen_bg.into());
+    // 圆心 logo
+    if let Some(r) = active {
+        if let Some(key) = logo_key(&r.platform_id) {
+            if let Some(bmp) = platform_logos().get(key) {
+                let ls = scale(15, st.dpi);
+                let logo_dc = CreateCompatibleDC(Some(hdc));
+                let old = SelectObject(logo_dc, bmp.hbmp.into());
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = AlphaBlend(
+                    hdc, cx - ls / 2, cy - ls / 2, ls, ls, logo_dc, 0, 0, bmp.w, bmp.h, blend,
+                );
+                SelectObject(logo_dc, old);
+                let _ = DeleteDC(logo_dc);
+            }
+        }
+    }
+
+    // 右侧文字：余额 · 百分比
+    SetBkMode(hdc, TRANSPARENT);
+    let tr = RECT {
+        left: cx + r_ring + scale(8, st.dpi),
+        top: rc.top,
+        right: rc.right - scale(8, st.dpi),
+        bottom: rc.bottom,
+    };
+    let label = match active {
+        Some(r) => format!("{} · {}%", balance_text(r), pct),
+        None => "暂无数据".to_string(),
+    };
+    text(hdc, &label, &mut (tr.clone()), st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    EndPaint(hwnd, &ps);
+}
+
+// ============ 面板绘制（图三排版） ============
+
+unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+    let th = dark_theme();
+    let dpi = st.dpi;
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let pad = scale(16, dpi);
+
+    // 整体底色
+    fill(hdc, &rc, th.bg);
+    SetBkMode(hdc, TRANSPARENT);
+
+    // ============ 标题栏 ============
+    let title_h = scale(52, dpi);
+    if let Some(l) = &st.logo {
+        let logo_dc = CreateCompatibleDC(Some(hdc));
+        let old = SelectObject(logo_dc, l.hbmp.into());
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = AlphaBlend(
+            hdc, pad, (title_h - scale(30, dpi)) / 2, scale(30, dpi), scale(30, dpi),
+            logo_dc, 0, 0, l.w, l.h, blend,
+        );
+        SelectObject(logo_dc, old);
+        let _ = DeleteDC(logo_dc);
+    }
+    let mut nr = RECT {
+        left: pad + scale(40, dpi),
+        top: scale(6, dpi),
+        right: w / 2,
+        bottom: title_h / 2 + scale(4, dpi),
+    };
+    text(hdc, "Agkehub", &mut nr, st.font_title, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let mut sr = RECT {
+        left: pad + scale(40, dpi),
+        top: title_h / 2,
+        right: w / 2 + scale(40, dpi),
+        bottom: title_h - scale(6, dpi),
+    };
+    text(hdc, "多平台 AI 账号管理", &mut sr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // 刷新按钮（右上）
+    let btn_s = scale(30, dpi);
+    st.btn_refresh = RECT {
+        left: w - pad - btn_s * 2 - scale(10, dpi),
+        top: (title_h - btn_s) / 2,
+        right: w - pad - btn_s - scale(10, dpi),
+        bottom: (title_h + btn_s) / 2,
+    };
+    round_button(hdc, if st.busy { "…" } else { "⟳" }, &mut (st.btn_refresh.clone()), st.font_title, th.btn, th.text, scale(8, dpi));
+    // 设置按钮（打开主窗）
+    let mut br2 = st.btn_refresh;
+    br2.left += btn_s + scale(10, dpi);
+    br2.right += btn_s + scale(10, dpi);
+    round_button(hdc, "⚙", &mut br2, st.font_title, th.btn, th.text, scale(8, dpi));
+
+    let active = active_row(st);
+    let pct = active.map(percent_of).unwrap_or(0);
+
+    // ============ 左：大圆环 ============
+    let ring_cx = pad + scale(95, dpi);
+    let ring_cy = title_h + scale(110, dpi);
+    let ring_r = scale(78, dpi);
+    let pen_bg = CreatePen(PS_SOLID, scale(9, dpi), COLORREF(0x2E2838));
+    let old_pen = SelectObject(hdc, pen_bg.into());
+    let _ = Ellipse(hdc, ring_cx - ring_r, ring_cy - ring_r, ring_cx + ring_r, ring_cy + ring_r);
+    if pct > 0 {
+        let pen = CreatePen(PS_SOLID, scale(9, dpi), th.accent);
+        SelectObject(hdc, pen.into());
+        let pt_at = |deg: f64| {
+            let rad = deg * std::f64::consts::PI / 180.0;
+            (
+                ring_cx as f64 + ring_r as f64 * rad.cos(),
+                ring_cy as f64 - ring_r as f64 * rad.sin(),
+            )
+        };
+        let end_deg = -90.0 + 360.0 * (pct.min(100) as f64) / 100.0;
+        let (sx, sy) = pt_at(-90.0);
+        let (ex, ey) = pt_at(end_deg);
+        let _ = windows::Win32::Graphics::Gdi::Arc(
+            hdc,
+            ring_cx - ring_r, ring_cy - ring_r, ring_cx + ring_r, ring_cy + ring_r,
+            sx as i32, sy as i32, ex as i32, ey as i32,
+        );
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(pen_bg.into());
+    // 圆环中心：可用额度大数字 + 单位 + 账号名
+    let val_str = active.map(balance_text).unwrap_or_else(|| "0".into());
+    let mut vr = RECT {
+        left: ring_cx - ring_r,
+        top: ring_cy - scale(34, dpi),
+        right: ring_cx + ring_r,
+        bottom: ring_cy + scale(2, dpi),
+    };
+    text(hdc, &val_str, &mut vr, st.font_big, th.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let mut ur = RECT {
+        left: ring_cx - ring_r,
+        top: ring_cy + scale(2, dpi),
+        right: ring_cx + ring_r,
+        bottom: ring_cy + scale(24, dpi),
+    };
+    let unit_str = active.map(|r| r.unit.clone()).unwrap_or_else(|| "credits".into());
+    text(hdc, &unit_str, &mut ur, st.font_small, th.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let mut ar = RECT {
+        left: ring_cx - ring_r - scale(10, dpi),
+        top: ring_cy + scale(26, dpi),
+        right: ring_cx + ring_r + scale(10, dpi),
+        bottom: ring_cy + scale(44, dpi),
+    };
+    let name_str = active.map(|r| r.name.clone()).unwrap_or_default();
+    text(hdc, &name_str, &mut ar, st.font_small, th.accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // ============ 右：三行进度卡 ============
+    let card_left = pad + scale(210, dpi);
+    let card_right = w - pad;
+    let card_h = scale(64, dpi);
+    let gap = scale(10, dpi);
+    let mut cy = title_h + scale(14, dpi);
+
+    let used = active
+        .and_then(|r| r.total.zip(r.available))
+        .map(|(t, a)| (t - a).max(0.0));
+    let cards: [(String, String, i64); 3] = [
+        (
+            "可用额度".into(),
+            active
+                .map(|r| r.available.map(|v| format_num(v, &r.unit)).unwrap_or_else(|| "-".into()))
+                .unwrap_or_else(|| "-".into()),
+            pct,
+        ),
+        (
+            "已用额度".into(),
+            used.map(|v| format_num(v, &active.map(|r| r.unit.as_str()).unwrap_or("credits")))
+                .unwrap_or_else(|| "-".into()),
+            used.and_then(|_| active.and_then(|r| r.total).filter(|t| *t > 0.0))
+                .map(|t| (((used.unwrap_or(0.0)) / t).clamp(0.0, 1.0) * 100.0) as i64)
+                .unwrap_or(0),
+        ),
+        (
+            "今日签到".into(),
+            match active.map(|r| r.checked) {
+                Some(Some(true)) => "✓ 已签".into(),
+                Some(Some(false)) => "未签".into(),
+                Some(None) => "不支持".into(),
+                None => "-".into(),
+            },
+            match active.map(|r| r.checked) {
+                Some(Some(true)) => 100,
+                _ => 0,
+            },
+        ),
+    ];
+    for (title_s, val_s, bar_pct) in cards {
+        let rr = RECT { left: card_left, top: cy, right: card_right, bottom: cy + card_h };
+        round_fill(hdc, &rr, scale(10, dpi), th.panel, th.border);
+        // 左侧小圆图标（accent 色块）
+        let ic = scale(12, dpi);
+        let brush = CreateSolidBrush(th.accent);
+        let _ = Ellipse(hdc, rr.left + scale(12, dpi), cy + scale(12, dpi), rr.left + scale(12, dpi) + ic, cy + scale(12, dpi) + ic);
+        let _ = DeleteObject(brush.into());
+        // 标题 + 数值
+        let mut t1 = RECT {
+            left: rr.left + scale(32, dpi),
+            top: cy + scale(6, dpi),
+            right: rr.right - scale(50, dpi),
+            bottom: cy + scale(24, dpi),
+        };
+        text(hdc, &title_s, &mut t1, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let mut t2 = RECT {
+            left: rr.left + scale(32, dpi),
+            top: cy + scale(20, dpi),
+            right: rr.right - scale(50, dpi),
+            bottom: cy + scale(44, dpi),
+        };
+        text(hdc, &val_s, &mut t2, st.font_title, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // 右上百分比
+        let mut t3 = rr;
+        t3.left = t3.right - scale(52, dpi);
+        t3.top = cy + scale(8, dpi);
+        t3.bottom = cy + scale(26, dpi);
+        text(hdc, &format!("{}%", bar_pct), &mut t3, st.font_small, CYAN, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        // 底部进度条
+        let bar_r = RECT {
+            left: rr.left + scale(32, dpi),
+            top: cy + card_h - scale(12, dpi),
+            right: rr.right - scale(14, dpi),
+            bottom: cy + card_h - scale(8, dpi),
+        };
+        fill(hdc, &bar_r, COLORREF(0x3A3448));
+        let bw = (bar_r.right - bar_r.left) * bar_pct.min(100) as i32 / 100;
+        if bw > 0 {
+            let fb = RECT { right: bar_r.left + bw, ..bar_r };
+            fill(hdc, &fb, CYAN);
+        }
+        cy += card_h + gap;
+    }
+
+    // ============ 账号列表 ============
+    let list_top = cy + scale(2, dpi);
+    let list_head = scale(30, dpi);
+    let row_h = scale(34, dpi);
+    let max_rows = 4usize;
+    let shown = st.rows.len().min(max_rows);
+    let list_h = list_head + shown as i32 * (row_h + scale(2, dpi)) + scale(10, dpi);
+    let lr = RECT { left: pad, top: list_top, right: w - pad, bottom: list_top + list_h };
+    round_fill(hdc, &lr, scale(10, dpi), th.panel, th.border);
+    let mut hr = RECT {
+        left: lr.left + scale(12, dpi),
+        top: lr.top + scale(6, dpi),
+        right: lr.right - scale(12, dpi),
+        bottom: lr.top + list_head,
+    };
+    text(hdc, &format!("账号列表（共 {} 个）", st.rows.len()), &mut hr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    st.row_rects.clear();
+    let mut ry = lr.top + list_head;
+    for r in st.rows.iter().take(shown) {
+        let rr = RECT {
+            left: lr.left + scale(8, dpi),
+            top: ry,
+            right: lr.right - scale(8, dpi),
+            bottom: ry + row_h,
+        };
+        // 活跃账号行高亮
+        if r.id == st.active_id {
+            round_fill(hdc, &rr, scale(8, dpi), COLORREF(0x403052), th.accent);
+        }
+        // 状态点：活跃 = accent 实心，否则灰
+        let dot = scale(6, dpi);
+        let brush = CreateSolidBrush(if r.id == st.active_id { th.accent } else { COLORREF(0x555060) });
+        let _ = Ellipse(hdc, rr.left + scale(8, dpi), ry + (row_h - dot) / 2, rr.left + scale(8, dpi) + dot, ry + (row_h - dot) / 2 + dot);
+        let _ = DeleteObject(brush.into());
+        // logo + 名字
+        if let Some(key) = logo_key(&r.platform_id) {
+            if let Some(bmp) = platform_logos().get(key) {
+                let ls = scale(18, dpi);
+                let logo_dc = CreateCompatibleDC(Some(hdc));
+                let old = SelectObject(logo_dc, bmp.hbmp.into());
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = AlphaBlend(
+                    hdc, rr.left + scale(20, dpi), ry + (row_h - ls) / 2, ls, ls, logo_dc, 0, 0, bmp.w, bmp.h, blend,
+                );
+                SelectObject(logo_dc, old);
+                let _ = DeleteDC(logo_dc);
+            }
+        }
+        let mut nr = RECT {
+            left: rr.left + scale(44, dpi),
+            top: rr.top,
+            right: rr.right - scale(90, dpi),
+            bottom: rr.bottom,
+        };
+        text(hdc, &r.name, &mut nr, st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let mut vr = rr;
+        vr.left = vr.right - scale(84, dpi);
+        text(hdc, &balance_text(r), &mut vr, st.font_body, CYAN, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        st.row_rects.push((r.id.clone(), rr));
+        ry += row_h + scale(2, dpi);
+    }
+    if st.rows.len() > max_rows {
+        let mut mr = RECT {
+            left: lr.left + scale(12, dpi),
+            top: ry,
+            right: lr.right - scale(12, dpi),
+            bottom: lr.bottom - scale(4, dpi),
+        };
+        text(hdc, &format!("…还有 {} 个", st.rows.len() - max_rows), &mut mr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // ============ 底部：上次刷新 + 查看详情 ============
+    let foot_top = lr.bottom + scale(10, dpi);
+    let foot_h = scale(36, dpi);
+    let mut fr = RECT {
+        left: pad,
+        top: foot_top,
+        right: w - pad,
+        bottom: foot_top + foot_h,
+    };
+    let mut sr = fr.clone();
+    sr.right = sr.left + scale(180, dpi);
+    text(hdc, &format!("⚡ 上次刷新 {}", st.updated), &mut sr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    st.btn_detail = RECT {
+        left: fr.right - scale(110, dpi),
+        top: fr.top,
+        right: fr.right,
+        bottom: fr.bottom,
+    };
+    round_button(hdc, "查看详情 →", &mut st.btn_detail.clone(), st.font_body, th.btn, th.text, scale(8, dpi));
+
+    // 兜底：窗口比内容矮时裁剪提示（调试期用）
+    let _ = (h, foot_h);
+    EndPaint(hwnd, &ps);
+}
+
+use crate::widget_native::fill;
+use crate::widget_native::format_num;

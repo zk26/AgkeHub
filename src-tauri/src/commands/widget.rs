@@ -28,6 +28,18 @@ pub fn widget_open_main(app: AppHandle) -> AgResult<String> {
     Ok("已打开主窗口".to_string())
 }
 
+/// 切换任务栏余额徽章（设置页开关）
+#[tauri::command]
+pub fn tray_badge_toggle(app: AppHandle) -> AgResult<String> {
+    crate::tray_badge::toggle_badge_impl(&app)
+}
+
+/// 徽章当前是否开启
+#[tauri::command]
+pub fn tray_badge_status() -> AgResult<crate::models::ApiResponse<bool>> {
+    Ok(crate::models::ApiResponse::ok(crate::tray_badge::badge_enabled()))
+}
+
 /// 显示并聚焦主窗口（托盘共用）
 pub fn show_main(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {

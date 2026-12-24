@@ -52,6 +52,8 @@ static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 const POS_KEY: &str = "widget.pos";
 const TIMER_RELOAD: usize = 1;
+/// 积分自动刷新 tick（60s）：距上次刷新超过 widget.refresh_secs 才触发（0 = 关闭）
+const TIMER_AUTOREFRESH: usize = 2;
 const WM_RELOAD_DONE: u32 = WM_APP + 1;
 /// WM_MOUSELEAVE（windows-rs 归在 Win32_UI_Controls，为避免引入额外 feature 直接写值）
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -82,20 +84,20 @@ pub fn notify_widget_reload() {
 }
 
 // —— 主题配色（与前端 main.css 的 8 套主题一一对应） ——
-struct WidgetTheme {
-    bg: COLORREF,
-    panel: COLORREF,
-    accent: COLORREF,
-    text: COLORREF,
-    sub: COLORREF,
-    border: COLORREF,
-    btn: COLORREF,
+pub(crate) struct WidgetTheme {
+    pub(crate) bg: COLORREF,
+    pub(crate) panel: COLORREF,
+    pub(crate) accent: COLORREF,
+    pub(crate) text: COLORREF,
+    pub(crate) sub: COLORREF,
+    pub(crate) border: COLORREF,
+    pub(crate) btn: COLORREF,
     /// 浅色主题：悬停时向黑色混合，深色主题向白色混合
-    light: bool,
+    pub(crate) light: bool,
 }
 
 /// "#rrggbb" → COLORREF(0x00BBGGRR)
-fn parse_color(hex: &str) -> COLORREF {
+pub(crate) fn parse_color(hex: &str) -> COLORREF {
     let h = hex.trim_start_matches('#');
     let v = u32::from_str_radix(h, 16).unwrap_or(0x333333);
     let r = v & 0xff;
@@ -105,7 +107,7 @@ fn parse_color(hex: &str) -> COLORREF {
 }
 
 /// 颜色按百分比混合：pct 为 b 的占比（0~100）
-fn blend(a: COLORREF, b: COLORREF, pct: u32) -> COLORREF {
+pub(crate) fn blend(a: COLORREF, b: COLORREF, pct: u32) -> COLORREF {
     let mix = |x: u32, y: u32| ((x * (100 - pct) + y * pct) / 100) & 0xff;
     let ar = a.0 & 0xff;
     let ag = (a.0 >> 8) & 0xff;
@@ -116,8 +118,8 @@ fn blend(a: COLORREF, b: COLORREF, pct: u32) -> COLORREF {
     COLORREF(mix(ar, br) | (mix(ag, bg) << 8) | (mix(ab, bb) << 16))
 }
 
-const WHITE: COLORREF = COLORREF(0x00FFFFFF);
-const BLACK: COLORREF = COLORREF(0x00000000);
+pub(crate) const WHITE: COLORREF = COLORREF(0x00FFFFFF);
+pub(crate) const BLACK: COLORREF = COLORREF(0x00000000);
 
 fn hover_color(c: COLORREF, light: bool) -> COLORREF {
     if light {
@@ -127,7 +129,7 @@ fn hover_color(c: COLORREF, light: bool) -> COLORREF {
     }
 }
 
-fn theme_palette(id: &str) -> WidgetTheme {
+pub(crate) fn theme_palette(id: &str) -> WidgetTheme {
     // (bg, panel, accent, text, sub, border, btn, light)
     let (bg, panel, accent, text, sub, border, btn, light) = match id {
         // 暖橙火（浅色）
@@ -217,11 +219,11 @@ struct WidgetState {
 }
 
 /// 解码后的 logo 位图
-struct LogoBitmap {
-    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
-    size: i32,
-    w: i32,
-    h: i32,
+pub(crate) struct LogoBitmap {
+    pub(crate) hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    pub(crate) size: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 // GDI 位图句柄可跨线程安全使用（仅作为只读绘制源）
@@ -237,7 +239,7 @@ impl Drop for LogoBitmap {
 }
 
 /// PNG → 32bpp 预乘 BGRA DIB（AlphaBlend 需要），失败返回 None（画不了就不画 logo）
-fn decode_logo() -> Option<LogoBitmap> {
+pub(crate) fn decode_logo() -> Option<LogoBitmap> {
     let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -357,11 +359,11 @@ pub fn toggle_widget_impl(app: &AppHandle) -> AgResult<String> {
     Ok("已固定到桌面".to_string())
 }
 
-fn scale(v: i32, dpi: u32) -> i32 {
+pub(crate) fn scale(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
-fn make_font(dpi: u32, height: i32, bold: bool) -> HFONT {
+pub(crate) fn make_font(dpi: u32, height: i32, bold: bool) -> HFONT {
     let face = HSTRING::from("Microsoft YaHei UI");
     unsafe {
         CreateFontW(
@@ -503,7 +505,7 @@ pub(crate) fn format_num(v: f64, unit: &str) -> String {
 }
 
 /// PNG 字节流 → 32bpp 预乘 BGRA DIB（背景图/平台 logo 用，支持任意尺寸）
-fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
+pub(crate) fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -557,7 +559,7 @@ fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
 }
 
 /// 平台 logo 位图缓存（进程级，include_bytes 打包、解码一次）
-fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
+pub(crate) fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
     static LOGOS: OnceLock<HashMap<String, LogoBitmap>> = OnceLock::new();
     LOGOS.get_or_init(|| {
         let mut m = HashMap::new();
@@ -576,7 +578,7 @@ fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
 }
 
 /// platform_id → logo 缓存键
-fn logo_key(platform_id: &str) -> Option<&'static str> {
+pub(crate) fn logo_key(platform_id: &str) -> Option<&'static str> {
     match platform_id {
         "trae" | "trae_enterprise" => Some("trae"),
         "workbuddy" => Some("codebuddy"),
@@ -619,7 +621,7 @@ fn spawn_refresh(app: AppHandle, hwnd: isize) {
 }
 
 /// 把坐标收敛到所在显示器的工作区内（多显示器/拔掉副屏后不会跑到屏幕外）
-fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+pub(crate) fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     let probe = RECT { left: x, top: y, right: x + w, bottom: y + h };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -758,6 +760,7 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
     );
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     let _ = SetTimer(Some(hwnd), TIMER_RELOAD, 30_000, None);
+    let _ = SetTimer(Some(hwnd), TIMER_AUTOREFRESH, 60_000, None);
 
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
     if !ptr.is_null() {
@@ -906,6 +909,33 @@ unsafe extern "system" fn widget_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 resize_to_content(hwnd, st);
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if wp.0 == TIMER_AUTOREFRESH as usize && !ptr.is_null() {
+                let st = &mut *ptr;
+                // widget.refresh_secs（0 = 关闭），到期自动刷一轮积分
+                let interval = st
+                    .svc
+                    .db
+                    .get_setting("widget.refresh_secs")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|n| n.clamp(0, 3600))
+                    .unwrap_or(300);
+                if interval > 0 {
+                    let last: Option<i64> = st
+                        .svc
+                        .db
+                        .get_setting("widget.last_refresh_at")
+                        .and_then(|s| s.parse().ok());
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let due = match last {
+                        Some(t) => now_ts - t >= interval as i64,
+                        None => true,
+                    };
+                    if due {
+                        let _ = st.svc.db.set_setting("widget.last_refresh_at", &now_ts.to_string());
+                        spawn_refresh(st.app.clone(), hwnd.0 as isize);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -1238,7 +1268,7 @@ unsafe fn draw_section(
     *y += pad / 2;
 }
 
-unsafe fn fill(hdc: HDC, r: &RECT, c: COLORREF) {
+pub(crate) unsafe fn fill(hdc: HDC, r: &RECT, c: COLORREF) {
     let brush = CreateSolidBrush(c);
     FillRect(hdc, r, brush);
     // FillRect 用完即可释放（FillRect 是即时绘制的，不持有画刷）
@@ -1246,14 +1276,14 @@ unsafe fn fill(hdc: HDC, r: &RECT, c: COLORREF) {
 }
 
 /// 画 1px 边框（画刷即时释放，避免每次重绘泄漏 GDI 对象）
-unsafe fn frame(hdc: HDC, r: &RECT, c: COLORREF) {
+pub(crate) unsafe fn frame(hdc: HDC, r: &RECT, c: COLORREF) {
     let brush = CreateSolidBrush(c);
     let _ = FrameRect(hdc, r, brush);
     let _ = DeleteObject(brush.into());
 }
 
 /// 圆角填充（填充 + 边框一体的 RoundRect，对应前端卡片观感；border 为 0 则用填充色描边即无边效果）
-unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORREF, border_c: COLORREF) {
+pub(crate) unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORREF, border_c: COLORREF) {
     let brush = CreateSolidBrush(fill_c);
     let pen = CreatePen(PS_SOLID, 1, if border_c.0 == 0 { fill_c } else { border_c });
     let old_brush = SelectObject(hdc, brush.into());
@@ -1265,7 +1295,7 @@ unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORREF, border_c
     let _ = DeleteObject(brush.into());
 }
 
-unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {
+pub(crate) unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {
     let old = SelectObject(hdc, font.into());
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
@@ -1275,7 +1305,7 @@ unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fm
 }
 
 /// 圆角按钮：圆角填充 + 居中文字
-unsafe fn round_button(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, bg: COLORREF, fg: COLORREF, radius: i32) {
+pub(crate) unsafe fn round_button(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, bg: COLORREF, fg: COLORREF, radius: i32) {
     round_fill(hdc, r, radius, bg, COLORREF(0));
     text(hdc, s, r, font, fg, DT_CENTER);
 }

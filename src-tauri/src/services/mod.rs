@@ -25,6 +25,16 @@ pub const SET_WIDGET_TEXT_COLOR: &str = "widget.text_color";
 pub const SET_WIDGET_BG_IMAGE: &str = "widget.bg_image";
 pub const SET_WIDGET_TOPMOST: &str = "widget.topmost";
 pub const SET_TRAY_SUMMARY: &str = "app.tray_summary";
+/// 任务栏余额徽章开关（"1" 开 / "0" 关）
+pub const SET_TRAY_BADGE: &str = "tray_badge.enabled";
+/// 主页自动刷新间隔（秒，0 = 关闭）
+pub const SET_HOME_REFRESH_SECS: &str = "app.home_refresh_secs";
+/// 任务栏徽章积分刷新间隔（秒，60-3600，默认 300）
+pub const SET_BADGE_REFRESH_SECS: &str = "badge.refresh_secs";
+/// 桌面小组件积分自动刷新间隔（秒，0 = 关闭，默认 300）
+pub const SET_WIDGET_REFRESH_SECS: &str = "widget.refresh_secs";
+/// 打开主程序自动加载桌面小插件（"1" 开）
+pub const SET_AUTO_WIDGET: &str = "app.auto_widget";
 
 /// 允许通过 settings_set 修改的非敏感配置键
 pub const SETTING_KEYS_ALLOWED: &[&str] = &[
@@ -40,6 +50,11 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_WIDGET_BG_IMAGE,
     SET_WIDGET_TOPMOST,
     SET_TRAY_SUMMARY,
+    SET_TRAY_BADGE,
+    SET_HOME_REFRESH_SECS,
+    SET_BADGE_REFRESH_SECS,
+    SET_WIDGET_REFRESH_SECS,
+    SET_AUTO_WIDGET,
 ];
 
 pub fn default_setting(key: &str) -> Option<&'static str> {
@@ -48,6 +63,9 @@ pub fn default_setting(key: &str) -> Option<&'static str> {
         SET_TIMEOUT_SECONDS => Some("30"),
         SET_RETRY_MAX_ATTEMPTS => Some("3"),
         SET_KEEP_HISTORY => Some("true"),
+        SET_HOME_REFRESH_SECS => Some("0"),
+        SET_BADGE_REFRESH_SECS => Some("300"),
+        SET_WIDGET_REFRESH_SECS => Some("300"),
         _ => None,
     }
 }

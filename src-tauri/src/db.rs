@@ -47,6 +47,11 @@ impl Db {
             conn.execute_batch(SCHEMA_V2)?;
             conn.pragma_update(None, "user_version", 2)?;
         }
+        if version < 3 {
+            // 账号手动排序：按现有 created_at DESC 初始化，拖拽后持久化
+            conn.execute_batch(SCHEMA_V3)?;
+            conn.pragma_update(None, "user_version", 3)?;
+        }
         Ok(())
     }
 
@@ -54,10 +59,17 @@ impl Db {
 
     pub fn insert_account(&self, a: &Account) -> AgResult<()> {
         let conn = self.conn();
+        let next_sort: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM accounts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         conn.execute(
             "INSERT INTO accounts (id, platform_id, platform_account_id, account_name, nickname,
-             avatar_url, account_type, group_id, note, auth_status, enabled, created_at, updated_at, last_verified_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+             avatar_url, account_type, group_id, note, auth_status, enabled, created_at, updated_at, last_verified_at, sort_order)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 a.id,
                 a.platform_id,
@@ -73,8 +85,23 @@ impl Db {
                 a.created_at,
                 a.updated_at,
                 a.last_verified_at,
+                next_sort,
             ],
         )?;
+        Ok(())
+    }
+
+    /// 批量写入账号排序（拖拽排序持久化）
+    pub fn set_account_orders(&self, ordered_ids: &[String]) -> AgResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE accounts SET sort_order = ?1 WHERE id = ?2",
+                params![(idx + 1) as i64, id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -135,7 +162,7 @@ impl Db {
             bind.push(like.clone());
             bind.push(like);
         }
-        sql.push_str(" ORDER BY created_at DESC");
+        sql.push_str(" ORDER BY sort_order ASC, created_at DESC");
 
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
@@ -623,6 +650,12 @@ impl Db {
         Ok(())
     }
 
+    /// 删除设置键（不存在时静默成功）
+    pub fn delete_setting(&self, key: &str) -> AgResult<()> {
+        self.conn().execute("DELETE FROM settings WHERE key=?1", params![key])?;
+        Ok(())
+    }
+
     pub fn all_settings(&self) -> AgResult<Vec<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
@@ -696,6 +729,7 @@ fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         last_verified_at: r.get("last_verified_at")?,
+        sort_order: r.get("sort_order").unwrap_or(0),
     })
 }
 
@@ -1117,6 +1151,14 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     redirect_uri TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
+);
+"#;
+
+/// V3：账号手动排序（拖拽排序持久化）
+const SCHEMA_V3: &str = r#"
+ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+UPDATE accounts SET sort_order = (
+  SELECT COUNT(*) + 1 FROM accounts a2 WHERE a2.created_at > accounts.created_at
 );
 "#;
 

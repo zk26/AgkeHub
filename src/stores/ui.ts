@@ -92,3 +92,12 @@ export const checkinTick = ref(0);
 export function bumpCheckin() {
   checkinTick.value += 1;
 }
+
+// ============ 应用更新状态（启动静默检查 + 版本号红点） ============
+export const updateAvailable = ref(false);
+export const updateLatestVersion = ref("");
+
+export function setUpdateState(latest: string | null) {
+  updateLatestVersion.value = latest ?? "";
+  updateAvailable.value = !!latest;
+}

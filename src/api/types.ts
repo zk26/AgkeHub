@@ -191,6 +191,8 @@ export interface ExternalProvider {
   name: string;
   key_hint: string;
   currency: string;
+  /** 是否支持 API Key 自动查询余额；false 时创建为手动记账 */
+  api_query: boolean;
 }
 
 export interface ExternalEntry {

@@ -16,6 +16,7 @@ mod external_provider;
 mod models;
 mod services;
 mod state;
+mod tray_badge;
 mod widget_native;
 
 use adapters::{qoder::QoderAdapter, trae::TraeAdapter, trae_enterprise::TraeEnterpriseAdapter, workbuddy::WorkBuddyAdapter};
@@ -48,23 +49,22 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // 数据目录：Roaming\AgkeHub（清晰命名，便于用户查找与迁移）
+            // 数据目录：安装目录可写 → 便携模式（数据/日志本地化在安装目录 data\），否则 Roaming\AgkeHub
             // 旧版本数据在 Roaming\com.agkehub.app，首次启动自动迁移
             let old_dir = handle.path().app_data_dir()?;
-            let data_dir = old_dir
-                .parent()
-                .map(|p| p.join("AgkeHub"))
-                .unwrap_or_else(|| old_dir.clone());
+            let (data_dir, portable) = commands::data::resolve_data_dir(&handle)?;
             std::fs::create_dir_all(&data_dir)?;
-            let old_db = old_dir.join("agkehub.db");
-            let new_db = data_dir.join("agkehub.db");
-            if old_db.exists() && !new_db.exists() {
-                std::fs::copy(&old_db, &new_db)?;
-                eprintln!(
-                    "[Agkehub] 已迁移旧版数据：{} → {}",
-                    old_dir.display(),
-                    data_dir.display()
-                );
+            if !portable {
+                let old_db = old_dir.join("agkehub.db");
+                let new_db = data_dir.join("agkehub.db");
+                if old_db.exists() && !new_db.exists() {
+                    std::fs::copy(&old_db, &new_db)?;
+                    eprintln!(
+                        "[Agkehub] 已迁移旧版数据：{} → {}",
+                        old_dir.display(),
+                        data_dir.display()
+                    );
+                }
             }
 
             // 数据库
@@ -159,6 +159,14 @@ pub fn run() {
                 .build(app)?;
             // 启动即生成托盘悬浮提示（各账号余额概览，可开关）
             commands::widget::update_tray_summary(&services);
+            // 任务栏余额徽章：按设置自动恢复（tray_badge.enabled = "1"）
+            if services.db.get_setting("tray_badge.enabled").as_deref() == Some("1") {
+                let _ = crate::tray_badge::toggle_badge_impl(app.handle());
+            }
+            // 桌面小插件：按设置自动恢复（app.auto_widget = "1"）
+            if services.db.get_setting("app.auto_widget").as_deref() == Some("1") {
+                let _ = crate::widget_native::toggle_widget_impl(app.handle());
+            }
             // 左键单击托盘 = 显示主窗口
             tray.on_tray_icon_event(|tray, event| {
                 if let TrayIconEvent::Click { button, .. } = event {
@@ -252,6 +260,14 @@ pub fn run() {
             commands::image::image_read_as_data_url,
             // 更新检查
             commands::update::update_check,
+            commands::update::update_download_and_install,
+            commands::account::account_reorder,
+            commands::widget::tray_badge_toggle,
+            commands::widget::tray_badge_status,
+            commands::setting::autostart_get,
+            commands::setting::autostart_set,
+            commands::credit::credit_query_config_get,
+            commands::credit::credit_query_config_set,
             // 数据目录
             commands::data::data_dir_path,
             commands::data::data_dir_open,

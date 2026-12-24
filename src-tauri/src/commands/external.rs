@@ -10,6 +10,8 @@ use std::sync::Arc;
 use tauri::State;
 
 const KEY_PREFIX: &str = "external-key";
+/// 自定义平台兼容接口地址的凭据库键前缀
+const BASE_URL_PREFIX: &str = "external-base";
 
 fn keyring_key(entry_id: &str) -> String {
     format!("{KEY_PREFIX}:{entry_id}")
@@ -52,7 +54,14 @@ async fn do_query(svc: &Arc<Services>, entry: &ExternalEntry) -> AgResult<Extern
             AgError::user_action("尚未配置该条目的 API Key")
                 .with_platform(&provider_id)
         })?;
-    match external_provider::query_balance(svc, &provider_id, api_key.trim()).await {
+    match external_provider::query_balance(
+        svc,
+        &provider_id,
+        api_key.trim(),
+        svc.creds.load(&format!("{BASE_URL_PREFIX}:{}", entry.id))?.as_deref(),
+    )
+    .await
+    {
         Ok((balance, currency)) => {
             svc.db.append_external_record(&ExternalBalanceRecord {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -115,6 +124,43 @@ pub async fn external_entry_add(
     if let Some(pid) = &input.provider_id {
         let p = external_provider::provider_by_id(pid)
             .ok_or_else(|| AgError::validation(format!("未知的内置平台：{pid}")))?;
+        // 无公开余额查询接口的平台（智谱/豆包/MiMo）按项目铁律不猜测 API，创建为手动记账
+        if !p.api_query {
+            kind = "manual".to_string();
+            provider_id = Some(p.id.to_string());
+            currency = input
+                .currency
+                .clone()
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| p.currency.to_string());
+            let now = now_rfc3339();
+            let entry = ExternalEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                name,
+                provider_id,
+                kind: kind.clone(),
+                currency: currency.clone(),
+                note: input.note.clone(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            svc.db.insert_external_entry(&entry)?;
+            logger::log_event(
+                &svc,
+                "info",
+                "external",
+                &format!("条目 {} 创建为手动记账（{} 暂无公开余额接口）", entry.name, p.name),
+                Some(pid),
+                Some(&entry.id),
+            );
+            return Ok(ApiResponse::ok(ExternalEntryView {
+                entry,
+                balance: None,
+                balance_source: None,
+                updated_at: None,
+            }));
+        }
         let key = input
             .api_key
             .as_deref()
@@ -141,6 +187,17 @@ pub async fn external_entry_add(
             updated_at: now,
         };
         svc.creds.save(&keyring_key(&entry.id), key)?;
+        // 自定义平台：兼容接口地址同样存凭据库（不进 DB 明文）
+        if p.id == "custom" {
+            let base = input
+                .base_url
+                .as_deref()
+                .map(|s| s.trim().trim_end_matches('/'))
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .ok_or_else(|| AgError::validation("自定义平台请填写兼容接口地址（http/https 开头）"))?;
+            svc.creds
+                .save(&format!("{BASE_URL_PREFIX}:{}", entry.id), base)?;
+        }
         svc.db.insert_external_entry(&entry)?;
         // 立即查询验证
         let view = match do_query(&svc, &entry).await {
@@ -159,6 +216,7 @@ pub async fn external_entry_add(
                 // 校验失败：回滚，避免残留无效条目
                 svc.db.delete_external_entry(&entry.id)?;
                 let _ = svc.creds.delete(&keyring_key(&entry.id));
+                let _ = svc.creds.delete(&format!("{BASE_URL_PREFIX}:{}", entry.id));
                 return Err(e);
             }
         };

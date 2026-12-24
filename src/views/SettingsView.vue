@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   databaseBackup,
@@ -41,11 +42,36 @@ async function load() {
     loading.value = false;
   }
 }
-onMounted(load);
+onMounted(() => {
+  void load();
+  void loadAutostart();
+});
 
 function settingValue(key: string): string {
   const found = overview.value?.settings.find(([k]) => k === key);
   return found?.[1] ?? "";
+}
+
+// —— 开机自启动（注册表状态，不走 settings 表） ——
+const autostart = ref(false);
+
+async function loadAutostart() {
+  try {
+    const res = await invoke<{ success: boolean; data: boolean }>("autostart_get");
+    autostart.value = res.data;
+  } catch {
+    autostart.value = false;
+  }
+}
+
+async function saveAutostart(on: boolean) {
+  try {
+    const res = await invoke<{ success: boolean; data: string }>("autostart_set", { enabled: on });
+    autostart.value = on;
+    pushToast("success", res.data);
+  } catch (err) {
+    showError(err, "设置开机自启动失败");
+  }
 }
 
 function defaultFor(key: string): string {
@@ -316,6 +342,76 @@ async function openDataDir() {
             <option value="true">保留</option>
             <option value="false">不保留</option>
           </select>
+        </div>
+        <div class="field">
+          <label>主页自动刷新（秒，0 = 关闭）</label>
+          <select
+            class="input"
+            :value="settingValue('app.home_refresh_secs') || defaultFor('app.home_refresh_secs')"
+            @change="(e: Event) => saveSetting('app.home_refresh_secs', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="0">关闭</option>
+            <option value="30">30 秒</option>
+            <option value="60">1 分钟</option>
+            <option value="300">5 分钟</option>
+            <option value="600">10 分钟</option>
+            <option value="1800">30 分钟</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>状态栏徽章自动刷新（秒，范围 60-3600）</label>
+          <input
+            class="input"
+            :value="settingValue('badge.refresh_secs') || defaultFor('badge.refresh_secs')"
+            @change="(e: Event) => saveSetting('badge.refresh_secs', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>桌面小组件自动刷新（秒，0 = 关闭）</label>
+          <select
+            class="input"
+            :value="settingValue('widget.refresh_secs') || defaultFor('widget.refresh_secs')"
+            @change="(e: Event) => saveSetting('widget.refresh_secs', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="0">关闭（仅手动刷新）</option>
+            <option value="60">1 分钟</option>
+            <option value="300">5 分钟</option>
+            <option value="600">10 分钟</option>
+            <option value="1800">30 分钟</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>开机自启动</label>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              :checked="autostart"
+              @change="(e: Event) => saveAutostart((e.target as HTMLInputElement).checked)"
+            />
+            系统启动后自动运行 AgkeHub（写入注册表启动项）
+          </label>
+        </div>
+        <div class="field">
+          <label>打开主程序自动加载状态栏插件</label>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              :checked="settingValue('tray_badge.enabled') === '1'"
+              @change="(e: Event) => saveSetting('tray_badge.enabled', (e.target as HTMLInputElement).checked ? '1' : '0')"
+            />
+            启动时自动显示任务栏余额徽章（悬停查看各账号额度）
+          </label>
+        </div>
+        <div class="field">
+          <label>打开主程序自动加载桌面小插件</label>
+          <label class="check-row">
+            <input
+              type="checkbox"
+              :checked="settingValue('app.auto_widget') === '1'"
+              @change="(e: Event) => saveSetting('app.auto_widget', (e.target as HTMLInputElement).checked ? '1' : '0')"
+            />
+            启动时自动显示桌面余额小插件
+          </label>
         </div>
       </div>
     </div>

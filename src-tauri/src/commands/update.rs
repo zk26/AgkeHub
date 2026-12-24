@@ -3,7 +3,7 @@
 use crate::error::{AgError, AgResult};
 use crate::services::Services;
 use serde::Deserialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 const DEFAULT_REPO: &str = "zk26/AgkeHub";
 /// Gitee 镜像仓库（Release 由 GitHub Actions 自动同步，国内访问快）
@@ -27,12 +27,20 @@ fn candidate_urls() -> Vec<(String, &'static str)> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct GhAsset {
+    name: Option<String>,
+    browser_download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GhRelease {
     tag_name: String,
     html_url: Option<String>,
     name: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
 }
 
 /// 检查更新结果
@@ -44,8 +52,10 @@ pub struct UpdateCheckResult {
     pub has_update: bool,
     pub release_url: String,
     pub release_notes: Option<String>,
-    /// 胜出的更新源：github / gitee
+    /// 胜出的更新源：github / ghfast / ghproxy / gitee
     pub source: String,
+    /// 安装包资产直链（软件内更新用），无则 None
+    pub asset_url: Option<String>,
 }
 
 fn parse_version(tag: &str) -> String {
@@ -128,11 +138,10 @@ async fn race_latest(
 }
 
 /// 检查更新：双源竞速取最快响应，release_url 指向胜出源（Gitee 源国内下载更快）
-#[tauri::command]
-pub async fn update_check(
-    state: State<'_, crate::state::AppState>,
-) -> AgResult<crate::models::ApiResponse<UpdateCheckResult>> {
-    let svc = &state.services;
+/// 检查更新核心逻辑（多源竞速），命令与软件内更新共用
+pub async fn update_check_inner(
+    svc: &std::sync::Arc<Services>,
+) -> AgResult<UpdateCheckResult> {
     let (rel, source) = race_latest(svc).await?;
     let latest = parse_version(&rel.tag_name);
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -141,6 +150,22 @@ pub async fn update_check(
         "gitee" => format!("https://gitee.com/{GITEE_REPO}/releases"),
         _ => format!("https://github.com/{DEFAULT_REPO}/releases"),
     });
+    // 安装包资产直链：优先 x64-setup.exe，其次任意 setup.exe
+    let asset_url = rel
+        .assets
+        .iter()
+        .find(|a| {
+            a.name
+                .as_deref()
+                .map(|n| n.contains("x64-setup.exe"))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.as_deref().map(|n| n.contains("setup.exe")).unwrap_or(false))
+        })
+        .and_then(|a| a.browser_download_url.clone());
     let result = UpdateCheckResult {
         current_version: current,
         latest_version: latest,
@@ -148,8 +173,99 @@ pub async fn update_check(
         release_url,
         release_notes: rel.body,
         source: source.to_string(),
+        asset_url,
     };
-    Ok(crate::models::ApiResponse::ok(result))
+    Ok(result)
+}
+
+/// 检查更新：多源竞速取最快响应，release_url 指向胜出源（Gitee 源国内下载更快）
+#[tauri::command]
+pub async fn update_check(
+    state: State<'_, crate::state::AppState>,
+) -> AgResult<crate::models::ApiResponse<UpdateCheckResult>> {
+    Ok(crate::models::ApiResponse::ok(
+        update_check_inner(&state.services).await?,
+    ))
+}
+
+/// 软件内更新：下载安装包到临时目录（进度经 update://progress 事件推送），
+/// 完成后启动 NSIS 静默安装并退出应用。
+#[tauri::command]
+pub async fn update_download_and_install(
+    state: State<'_, crate::state::AppState>,
+    app: tauri::AppHandle,
+) -> AgResult<crate::models::ApiResponse<String>> {
+    use tauri::Emitter;
+    let svc = &state.services;
+    let result = update_check_inner(svc).await?;
+    let asset_url = result.asset_url.ok_or_else(|| {
+        AgError::not_found("该 Release 未提供安装包资产，请前往下载页手动安装")
+    })?;
+    let dest = std::env::temp_dir().join(format!(
+        "agkehub-{}-setup.exe",
+        result.latest_version.replace('.', "-")
+    ));
+
+    let resp = svc
+        .http
+        .get(&asset_url)
+        .timeout(std::time::Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| AgError::internal(format!("下载安装包失败：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(AgError::internal(format!(
+            "下载安装包失败：服务器返回 {}",
+            resp.status()
+        )));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(&dest)
+        .await
+        .map_err(|e| AgError::internal(format!("创建临时文件失败：{e}")))?;
+    let mut downloaded: u64 = 0;
+    let mut stream = resp;
+    while let Some(chunk) = stream
+        .chunk()
+        .await
+        .map_err(|e| AgError::internal(format!("下载中断：{e}")))?
+    {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| AgError::internal(format!("写入临时文件失败：{e}")))?;
+        downloaded += chunk.len() as u64;
+        let percent = if total > 0 { downloaded * 100 / total } else { 0 };
+        let _ = app.emit(
+            "update://progress",
+            serde_json::json!({ "downloaded": downloaded, "total": total, "percent": percent }),
+        );
+    }
+    file.flush()
+        .await
+        .map_err(|e| AgError::internal(format!("保存临时文件失败：{e}")))?;
+    let _ = app.emit(
+        "update://progress",
+        serde_json::json!({ "downloaded": downloaded, "total": total, "percent": 100 }),
+    );
+
+    // 启动静默安装（installer.nsh 会自动结束旧实例），随后退出本应用
+    let dest_path = dest.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = std::process::Command::new(&dest_path)
+            .arg("/S")
+            .spawn();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if let Some(h) = app.get_webview_window("main") {
+            let _ = h.close();
+        }
+        app.exit(0);
+    });
+    Ok(crate::models::ApiResponse::ok(format!(
+        "安装包已下载到 {}，正在启动安装…",
+        dest.display()
+    )))
 }
 
 #[cfg(test)]

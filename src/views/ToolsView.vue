@@ -42,14 +42,22 @@ const queryingAll = ref(false);
 // 添加条目
 const showAdd = ref(false);
 const addKind = ref<"api" | "manual">("api");
+/** 本地 HTTP API 弹窗 */
+const showApiModal = ref(false);
 const addForm = ref({
   name: "",
   provider_id: "",
   api_key: "",
+  base_url: "",
   currency: "CNY",
   note: "",
 });
 const adding = ref(false);
+
+/** 当前选中的内置平台（null = 无） */
+const selectedProvider = computed(() =>
+  providers.value.find((p) => p.id === addForm.value.provider_id) ?? null,
+);
 
 // 记账
 const txEntry = ref<ExternalEntryView | null>(null);
@@ -144,14 +152,19 @@ async function submitAdd() {
   adding.value = true;
   try {
     if (addKind.value === "api") {
+      const manualLike = selectedProvider.value && !selectedProvider.value.api_query;
       await externalEntryAdd({
         name: addForm.value.name,
         provider_id: addForm.value.provider_id,
         api_key: addForm.value.api_key,
+        base_url: addForm.value.base_url || null,
         currency: providerCurrency(addForm.value.provider_id),
         note: addForm.value.note || null,
       });
-      pushToast("success", "条目已添加，API Key 校验通过");
+      pushToast(
+        "success",
+        manualLike ? "条目已添加（该平台暂无公开余额接口，创建为手动记账）" : "条目已添加，API Key 校验通过",
+      );
     } else {
       const view = await externalEntryAdd({
         name: addForm.value.name,
@@ -349,13 +362,14 @@ onMounted(load);
       <button
         class="btn"
         @click="
-          addForm = { name: '', provider_id: providers[0]?.id ?? '', api_key: '', currency: 'CNY', note: '' };
+          addForm = { name: '', provider_id: providers[0]?.id ?? '', api_key: '', base_url: '', currency: 'CNY', note: '' };
           addKind = 'api';
           showAdd = true;
         "
       >
         ＋ 添加条目
       </button>
+      <button class="btn" @click="showApiModal = true">本地 API</button>
     </div>
     <div v-if="platformBalances.length" style="margin-top: 12px">
       <div class="muted" style="margin-bottom: 6px">平台账号积分（来自账号管理）：</div>
@@ -429,12 +443,8 @@ onMounted(load);
     </table>
   </div>
 
-  <!-- 本地 HTTP API -->
-  <div class="panel" style="margin-top: 16px">
-    <div class="panel-title">
-      <span>本地 HTTP API</span>
-      <span class="muted">供其他 AI 工具 / 脚本查询余额、推送流水，仅绑定 127.0.0.1</span>
-    </div>
+  <!-- 本地 HTTP API（弹窗） -->
+  <Modal v-if="showApiModal" title="本地 HTTP API" width="640px" @close="showApiModal = false">
     <div class="actions-row" style="align-items: center">
       <span :class="'badge ' + (server?.running ? 'badge-ok' : 'badge-muted')">
         {{ server?.running ? "运行中" : "未启动" }}
@@ -461,7 +471,8 @@ onMounted(load);
         <code class="mono">GET {base_url}/entries/{"{id}"}/records</code> —— 余额历史
       </div>
     </div>
-  </div>
+    <div class="muted" style="margin-top: 10px">供其他 AI 工具 / 脚本查询余额、推送流水，仅绑定 127.0.0.1。</div>
+  </Modal>
 
   <!-- 添加条目 -->
   <Modal v-if="showAdd" title="添加 AI 工具条目" @close="showAdd = false">
@@ -483,10 +494,20 @@ onMounted(load);
           <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
         </select>
       </div>
-      <div class="field">
+      <div v-if="selectedProvider?.id === 'custom'" class="field">
+        <label>兼容接口地址 *</label>
+        <input v-model="addForm.base_url" class="input mono" placeholder="例如 https://api.example.com" />
+        <div class="muted" style="margin-top: 4px">将请求 {地址}/user/balance 查询余额（DeepSeek 兼容格式，常见中转站均支持）。</div>
+      </div>
+      <div v-if="selectedProvider && selectedProvider.api_query" class="field">
         <label>API Key *</label>
-        <input v-model="addForm.api_key" class="input mono" type="password" :placeholder="providers.find((p) => p.id === addForm.provider_id)?.key_hint" />
+        <input v-model="addForm.api_key" class="input mono" type="password" :placeholder="selectedProvider.key_hint" />
         <div class="muted" style="margin-top: 4px">保存后立即校验；Key 仅存于系统凭证库。仅做余额只读查询。</div>
+      </div>
+      <div v-else-if="selectedProvider" class="field">
+        <div class="muted" style="padding: 6px 0">
+          {{ selectedProvider.name }} 暂无公开的余额查询接口，将创建为手动记账条目（可记账跟踪花费）。
+        </div>
       </div>
     </template>
     <template v-else>

@@ -10,9 +10,12 @@ import {
   accountImportDesktop,
   accountList,
   accountRefreshToken,
+  accountReorder,
   accountRevokeToken,
   accountUpdate,
   accountValidate,
+  creditQueryConfigGet,
+  creditQueryConfigSet,
   groupCreate,
   groupList,
   onAuthCompleted,
@@ -62,6 +65,115 @@ const groupNameInput = ref<HTMLInputElement | null>(null);
 watch(showGroupModal, (v) => {
   if (v) nextTick(() => groupNameInput.value?.focus());
 });
+
+// ============ 长按拖拽排序 ============
+const dragId = ref<string | null>(null);
+let pressTimer: number | null = null;
+let pressStart = { x: 0, y: 0 };
+let pendingId: string | null = null;
+
+/** 有筛选条件时不允许拖拽（顺序持久化基于全列表） */
+function canDrag(): boolean {
+  return filtered.value.length === accounts.value.length && accounts.value.length > 1;
+}
+
+function startPressDrag(e: PointerEvent, id: string) {
+  if (!canDrag()) return;
+  // 只响应鼠标左键，且不在按钮/输入框上按下
+  if (e.button !== 0) return;
+  const t = e.target as HTMLElement;
+  if (t.closest("button, input, select, label")) return;
+  pendingId = id;
+  pressStart = { x: e.clientX, y: e.clientY };
+  pressTimer = window.setTimeout(() => {
+    dragId.value = id;
+  }, 500);
+}
+
+function movePressDrag(e: PointerEvent) {
+  if (pendingId && !dragId.value) {
+    // 长按生效前移动超过阈值：取消（避免误触）
+    if (Math.abs(e.clientX - pressStart.x) + Math.abs(e.clientY - pressStart.y) > 8) {
+      if (pressTimer !== null) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+      pendingId = null;
+    }
+    return;
+  }
+  if (!dragId.value) return;
+  const tr = (e.target as HTMLElement).closest("tr[data-acc-id]") as HTMLElement | null;
+  const overId = tr?.dataset.accId;
+  if (overId && overId !== dragId.value) {
+    // 本地重排（filtered 无筛选时与 accounts 同序）
+    const ids = accounts.value.map((a) => a.id);
+    const from = ids.indexOf(dragId.value);
+    const to = ids.indexOf(overId);
+    if (from >= 0 && to >= 0 && from !== to) {
+      const [moved] = accounts.value.splice(from, 1);
+      accounts.value.splice(to, 0, moved);
+    }
+  }
+}
+
+async function endPressDrag() {
+  if (pressTimer !== null) {
+    clearTimeout(pressTimer);
+    pressTimer = null;
+  }
+  const wasDragging = !!dragId.value;
+  pendingId = null;
+  dragId.value = null;
+  if (!wasDragging) return;
+  try {
+    await accountReorder(accounts.value.map((a) => a.id));
+    pushToast("success", "账号顺序已保存");
+    await load();
+  } catch (err) {
+    showError(err, "保存排序失败");
+    await load();
+  }
+}
+
+// ============ 账号查询频率设置（优先级高于全局刷新） ============
+const freqModal = ref(false);
+const freqTarget = ref<Account | null>(null);
+const freqForm = ref<{ mode: "global" | "never" | "monthly"; reset_day: number; force: boolean }>({
+  mode: "global",
+  reset_day: 1,
+  force: false,
+});
+
+async function openFreq(a: Account) {
+  freqTarget.value = a;
+  try {
+    const cfg = await creditQueryConfigGet(a.id);
+    freqForm.value = {
+      mode: (cfg.mode as "global" | "never" | "monthly") ?? "global",
+      reset_day: cfg.reset_day ?? 1,
+      force: !!cfg.force,
+    };
+  } catch {
+    freqForm.value = { mode: "global", reset_day: 1, force: false };
+  }
+  freqModal.value = true;
+}
+
+async function submitFreq() {
+  if (!freqTarget.value) return;
+  try {
+    await creditQueryConfigSet(freqTarget.value.id, {
+      mode: freqForm.value.mode,
+      reset_day: freqForm.value.reset_day,
+      force: freqForm.value.force,
+    });
+    pushToast("success", `「${freqTarget.value.account_name}」查询频率已保存`);
+    freqModal.value = false;
+  } catch (err) {
+    showError(err, "保存查询频率失败");
+  }
+}
 // 粘贴凭据表单（按平台字段共用）
 const tokenForm = ref({
   token: "",
@@ -544,6 +656,7 @@ async function submitGroup() {
     <table class="table">
       <thead>
         <tr>
+          <th style="width: 26px"><span title="拖动调整账号顺序">⠿</span></th>
           <th>账号</th>
           <th>平台</th>
           <th>授权状态</th>
@@ -553,7 +666,17 @@ async function submitGroup() {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="a in filtered" :key="a.id">
+        <tr
+          v-for="a in filtered"
+          :key="a.id"
+          :data-acc-id="a.id"
+          :class="{ 'row-dragging': dragId === a.id }"
+          @pointerdown="startPressDrag($event, a.id)"
+          @pointermove="movePressDrag($event)"
+          @pointerup="endPressDrag"
+          @pointercancel="endPressDrag"
+        >
+          <td class="drag-cell" title="长按此列拖动可调整账号顺序">⠿</td>
           <td>
             <div style="display: flex; align-items: center; gap: 10px">
               <PlatformLogo :platform-id="a.platform_id" :name="platformName(a.platform_id)" :size="34" />
@@ -599,6 +722,7 @@ async function submitGroup() {
                 成员
               </button>
               <button class="btn btn-sm" @click="editing = a">编辑</button>
+              <button class="btn btn-sm" @click="openFreq(a)">频率</button>
               <button class="btn btn-sm btn-danger" @click="doDelete(a)">删除</button>
             </div>
           </td>
@@ -880,6 +1004,42 @@ async function submitGroup() {
     </div>
   </Modal>
 
+  <!-- 查询频率设置弹窗 -->
+  <Modal v-if="freqModal && freqTarget" :title="'查询频率 · ' + freqTarget.account_name" width="460px" @close="freqModal = false">
+    <div class="field">
+      <label>查询模式</label>
+      <select v-model="freqForm.mode" class="input">
+        <option value="global">跟随全局设置</option>
+        <option value="never">不查询（完全停用余额刷新）</option>
+        <option value="monthly">每月额度模式（用完即停查，重置日恢复）</option>
+      </select>
+    </div>
+    <div v-if="freqForm.mode === 'monthly'" class="field">
+      <label>每月重置日（1-31，额度在这一天恢复）</label>
+      <input
+        v-model.number="freqForm.reset_day"
+        class="input"
+        type="number"
+        min="1"
+        max="31"
+      />
+    </div>
+    <div v-if="freqForm.mode === 'monthly'" class="field">
+      <label class="check-row">
+        <input v-model="freqForm.force" type="checkbox" />
+        余量为 0 时仍强制查询（在外部获得额度后勾选）
+      </label>
+    </div>
+    <div class="muted" style="margin: 6px 0 0; line-height: 1.7">
+      说明：月度额度账号用完后反复查询没有意义，该配置优先级高于全局自动刷新 ——
+      余量耗尽后到重置日前自动跳过查询，重置日当天恢复正常。手动单账号刷新不受影响。
+    </div>
+    <div class="modal-actions">
+      <button class="btn" @click="freqModal = false">取消</button>
+      <button class="btn btn-primary" @click="submitFreq">保存</button>
+    </div>
+  </Modal>
+
   <!-- 删除账号（主题化确认弹窗） -->
   <Modal
     v-if="deleteTarget"
@@ -903,6 +1063,23 @@ async function submitGroup() {
 </template>
 
 <style scoped>
+/* 长按拖拽排序 */
+.drag-cell {
+  color: var(--text-2);
+  cursor: grab;
+  user-select: none;
+  font-size: 14px;
+  text-align: center;
+}
+.row-dragging {
+  opacity: 0.55;
+  background: var(--accent-soft, rgba(0, 0, 0, 0.04));
+}
+.row-dragging .drag-cell {
+  cursor: grabbing;
+  color: var(--accent);
+}
+
 .acc-name {
   font-weight: 600;
   white-space: nowrap;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import {
   accountList,
   checkinGetAllStatus,
@@ -221,7 +222,20 @@ async function load() {
   }
 }
 
-onMounted(load);
+onMounted(async () => {
+  void load();
+  // 主页自动刷新：app.home_refresh_secs（0 = 关闭）
+  try {
+    const res = await invoke<{ success: boolean; data: { settings: [string, string][] } }>("settings_get_all");
+    const found = res.data.settings.find(([k]) => k === "app.home_refresh_secs");
+    const secs = Number(found?.[1] ?? "0");
+    if (secs > 0) {
+      setInterval(load, secs * 1000);
+    }
+  } catch {
+    /* 读取失败则不启用自动刷新 */
+  }
+});
 </script>
 
 <style scoped>

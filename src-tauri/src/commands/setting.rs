@@ -111,6 +111,26 @@ pub fn settings_set(
     if key == crate::services::SET_TRAY_SUMMARY {
         crate::commands::widget::update_tray_summary(&state.services);
     }
+    // 任务栏余额徽章开关立即生效（value 为 "1"/"0"）
+    if key == crate::services::SET_TRAY_BADGE {
+        let want_on = value == "1";
+        let is_on = crate::tray_badge::badge_enabled();
+        if want_on != is_on {
+            let app = state
+                .services
+                .app
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(app) = app {
+                let _ = crate::tray_badge::toggle_badge_impl(&app);
+            }
+        }
+    }
+    // 活跃账号切换（面板点击）立即重绘徽章
+    if key == "tray_badge.active_account" {
+        crate::tray_badge::notify_badge_reload();
+    }
     logger::log_event(
         &state.services,
         "info",
@@ -176,6 +196,54 @@ pub fn platform_credential_delete(
         None,
     );
     Ok(ApiResponse::ok("凭证已删除".to_string()))
+}
+
+// ============ 开机自启动（HKCU Run 注册表） ============
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn exe_path() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 读取开机自启动状态
+#[tauri::command]
+pub fn autostart_get() -> AgResult<crate::models::ApiResponse<bool>> {
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub"])
+        .output();
+    let enabled = matches!(out, Ok(o) if o.status.success());
+    Ok(crate::models::ApiResponse::ok(enabled))
+}
+
+/// 设置开机自启动（写/删 HKCU Run 注册表项）
+#[tauri::command]
+pub fn autostart_set(state: State<'_, AppState>, enabled: bool) -> AgResult<crate::models::ApiResponse<String>> {
+    let exe = exe_path();
+    let out = if enabled {
+        std::process::Command::new("reg")
+            .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub", "/t", "REG_SZ", "/d", &exe, "/f"])
+            .output()
+    } else {
+        std::process::Command::new("reg")
+            .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub", "/f"])
+            .output()
+    };
+    let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    if !ok {
+        return Err(AgError::internal("写注册表失败（可能被安全软件拦截）"));
+    }
+    logger::log_event(
+        &state.services,
+        "info",
+        "settings",
+        &format!("开机自启动已{}（exe：{}）", if enabled { "开启" } else { "关闭" }, exe),
+        None,
+        None,
+    );
+    Ok(crate::models::ApiResponse::ok(if enabled { "已开启开机自启动" } else { "已关闭开机自启动" }.to_string()))
 }
 
 /// 本地数据库备份
