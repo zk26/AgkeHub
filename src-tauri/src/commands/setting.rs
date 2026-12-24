@@ -131,6 +131,22 @@ pub fn settings_set(
     if key == "tray_badge.active_account" {
         crate::tray_badge::notify_badge_reload();
     }
+    // 桌面小插件开关立即生效（value 为 "1"/"0"）
+    if key == crate::services::SET_AUTO_WIDGET {
+        let want_on = value == "1";
+        let is_on = crate::widget_native::widget_visible();
+        if want_on != is_on {
+            let app = state
+                .services
+                .app
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(app) = app {
+                let _ = crate::widget_native::toggle_widget_impl(&app);
+            }
+        }
+    }
     logger::log_event(
         &state.services,
         "info",

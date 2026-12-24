@@ -215,6 +215,13 @@ body {
   color: var(--text-1);
 }
 
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 16px;
+  align-items: center;
+}
+
 .check-row input[type="checkbox"] {
   accent-color: var(--accent);
   width: 15px;

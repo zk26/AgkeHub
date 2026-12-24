@@ -222,8 +222,26 @@ async function load() {
   }
 }
 
-onMounted(async () => {
-  void load();
+// ============ 趋势图悬浮提示 ============
+const chartBox = ref<HTMLDivElement | null>(null);
+const trendHover = ref<{ x: number; y: number; title: string } | null>(null);
+
+function showTrendTip(p: { title: string; cx: number; cy: number }, e: MouseEvent) {
+  const box = chartBox.value?.getBoundingClientRect();
+  const svgEl = (e.currentTarget as SVGCircleElement).ownerSVGElement;
+  if (!box || !svgEl) return;
+  // preserveAspectRatio="none"：x/y 各自按 viewBox 拉伸比例换算
+  const vb = svgEl.viewBox.baseVal;
+  const sx = vb.width ? box.width / vb.width : 1;
+  const sy = vb.height ? box.height / vb.height : 1;
+  trendHover.value = {
+    x: p.cx * sx + 12,
+    y: p.cy * sy - 12,
+    title: p.title,
+  };
+}
+
+onMounted(async () => {  void load();
   // 主页自动刷新：app.home_refresh_secs（0 = 关闭）
   try {
     const res = await invoke<{ success: boolean; data: { settings: [string, string][] } }>("settings_get_all");
@@ -285,6 +303,23 @@ onMounted(async () => {
   width: 100%;
   height: auto;
   display: block;
+}
+/* 趋势图容器：悬浮提示的定位基准 */
+.chart-box {
+  position: relative;
+}
+.trend-tip {
+  position: absolute;
+  z-index: 5;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--panel, rgba(0, 0, 0, 0.75));
+  color: var(--text-1);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  border: 1px solid var(--border);
 }
 .trend-tick {
   font-size: 10px;
@@ -523,6 +558,7 @@ onMounted(async () => {
         趋势数据积累中：每天刷新积分后会自动生成曲线
       </div>
       <template v-else>
+        <div ref="chartBox" class="chart-box">
         <div class="trend-legend">
           <span class="legend-item">
             <i class="legend-line" style="background: var(--accent)" />
@@ -565,15 +601,16 @@ onMounted(async () => {
             <circle
               v-for="(p, i) in s.dots" :key="'sh' + i"
               :cx="p.cx" :cy="p.cy" r="10" fill="transparent"
-            >
-              <title>{{ p.title }}</title>
-            </circle>
+              style="pointer-events: all"
+              @mouseenter="showTrendTip(p, $event)"
+              @mouseleave="trendHover = null"
+            />
             <circle
               v-for="(p, i) in s.dots" :key="'sd' + i"
               :cx="p.cx" :cy="p.cy" r="2.6" :fill="s.color"
-            >
-              <title>{{ p.title }}</title>
-            </circle>
+              @mouseenter="showTrendTip(p, $event)"
+              @mouseleave="trendHover = null"
+            />
           </template>
           <!-- 总和曲线（强调色，置顶） -->
           <path
@@ -581,14 +618,25 @@ onMounted(async () => {
             stroke-linecap="round" stroke-linejoin="round"
           />
           <template v-for="(p, i) in trendChart.totalDots" :key="'tg' + i">
-            <circle :cx="p.cx" :cy="p.cy" r="10" fill="transparent">
-              <title>{{ p.title }}</title>
-            </circle>
-            <circle :cx="p.cx" :cy="p.cy" r="3.4" fill="var(--accent)">
-              <title>{{ p.title }}</title>
-            </circle>
+            <circle :cx="p.cx" :cy="p.cy" r="10" fill="transparent" style="pointer-events: all"
+              @mouseenter="showTrendTip(p, $event)"
+              @mouseleave="trendHover = null"
+            />
+            <circle :cx="p.cx" :cy="p.cy" r="3.4" fill="var(--accent)"
+              @mouseenter="showTrendTip(p, $event)"
+              @mouseleave="trendHover = null"
+            />
           </template>
         </svg>
+        <!-- 趋势悬浮提示（div 实现比 SVG title 可靠） -->
+        <div
+          v-if="trendHover"
+          class="trend-tip"
+          :style="{ left: trendHover.x + 'px', top: trendHover.y + 'px' }"
+        >
+          {{ trendHover.title }}
+        </div>
+        </div>
       </template>
     </div>
   </template>

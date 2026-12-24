@@ -235,6 +235,10 @@ pub fn toggle_badge_impl(app: &AppHandle) -> AgResult<String> {
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while BADGE_HWND.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         return Ok("任务栏余额徽章已关闭".to_string());
     }
     let svc = {
@@ -244,7 +248,14 @@ pub fn toggle_badge_impl(app: &AppHandle) -> AgResult<String> {
     let handle = app.clone();
     std::thread::Builder::new()
         .name("agkehub-badge".into())
-        .spawn(move || unsafe { badge_thread(handle, svc) })
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                badge_thread(handle, svc)
+            }));
+            if let Err(e) = result {
+                badge_log(&format!("徽章线程 panic：{}", panic_msg(&e)));
+            }
+        })
         .map_err(|e| AgError::internal(format!("启动任务栏徽章失败：{e}")))?;
     Ok("任务栏余额徽章已开启".to_string())
 }
@@ -264,6 +275,46 @@ pub fn notify_badge_reload() {
     }
 }
 
+// ============ 诊断日志（TEMP/agkehub-badge.log） ============
+
+fn badge_log(msg: &str) {
+    let line = format!(
+        "[{}] {}\n",
+        chrono::Local::now().format("%m-%d %H:%M:%S"),
+        msg
+    );
+    let path = std::env::temp_dir().join("agkehub-badge.log");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+    eprintln!("[badge] {msg}");
+}
+
+fn panic_msg(e: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = e.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = e.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// 窗口过程安全包裹：panic 不得跨 FFI 边界（否则整个进程 abort = 闪退）
+fn guard<F>(hwnd: HWND, msg: u32, f: F) -> LRESULT
+where
+    F: FnOnce() -> LRESULT,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(e) => {
+            badge_log(&format!("窗口过程 panic（msg={msg}）：{}", panic_msg(&e)));
+            LRESULT(0)
+        }
+    }
+}
+
 // ============ 窗口线程 ============
 
 unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
@@ -278,9 +329,8 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         ..Default::default()
     };
-    if RegisterClassW(&wc) == 0 {
-        return;
-    }
+    // 类已存在（关闭后快速重开）时返回 0，复用已注册类
+    let _ = RegisterClassW(&wc);
     let panel_class = HSTRING::from("AgkeHubBadgePanelClass");
     let wc2 = WNDCLASSW {
         lpfnWndProc: Some(panel_wndproc),
@@ -289,9 +339,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         ..Default::default()
     };
-    if RegisterClassW(&wc2) == 0 {
-        return;
-    }
+    let _ = RegisterClassW(&wc2);
 
     let state = Box::new(BadgeState {
         app: app.clone(),
@@ -391,6 +439,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
     let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 60_000, None);
     let _ = ShowWindow(hwnd, SW_SHOW);
     BADGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    badge_log("徽章窗口创建完成");
     // 首次立即刷新一轮积分（徽章刚开启，保证数据新鲜 + 确定活跃账号）
     spawn_refresh(app.clone(), hwnd.0 as isize);
 
@@ -428,6 +477,16 @@ unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) {
 // ============ 徽章窗口过程 ============
 
 unsafe extern "system" fn badge_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    // panic 不得跨 FFI 边界（会 abort 整个进程 = 闪退），统一 guard 包裹
+    guard(hwnd, msg, || unsafe { badge_wndproc_inner(hwnd, msg, wp, lp) })
+}
+
+unsafe fn badge_wndproc_inner(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,
@@ -583,6 +642,15 @@ unsafe fn track_leave(hwnd: HWND) {
 // ============ 面板窗口过程 ============
 
 unsafe extern "system" fn panel_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    guard(hwnd, msg, || unsafe { panel_wndproc_inner(hwnd, msg, wp, lp) })
+}
+
+unsafe fn panel_wndproc_inner(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,

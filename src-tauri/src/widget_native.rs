@@ -345,6 +345,11 @@ pub fn toggle_widget_impl(app: &AppHandle) -> AgResult<String> {
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+        // 等待窗口线程退出（最多 800ms），避免关闭后立刻开启时状态错乱
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while WIDGET_HWND.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         return Ok("小组件已关闭".to_string());
     }
     let svc = {
@@ -658,9 +663,8 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         ..Default::default()
     };
-    if RegisterClassW(&wc) == 0 {
-        return;
-    }
+    // 类已存在（关闭后快速重开）时 RegisterClassW 返回 0，直接复用即可
+    let _ = RegisterClassW(&wc);
 
     let dpi = 96u32;
     let initial_theme = theme_palette(

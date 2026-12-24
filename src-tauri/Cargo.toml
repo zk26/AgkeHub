@@ -1,6 +1,6 @@
 [package]
 name = "agkehub"
-version = "2.0.5"
+version = "2.0.6"
 description = "AgkeHub - 多平台 AI 账号管理中心"
 license = "GPL-2.0-only"
 authors = ["Agkehub"]

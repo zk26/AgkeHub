@@ -80,16 +80,53 @@ function defaultFor(key: string): string {
     "app.timeout_seconds": "30",
     "app.retry_max_attempts": "3",
     "app.keep_history_on_delete": "true",
+    "app.home_refresh_secs": "0",
+    "badge.refresh_secs": "300",
+    "widget.refresh_secs": "300",
+    "app.tray_summary": "1",
+    "tray_badge.enabled": "0",
+    "app.auto_widget": "0",
   };
   return map[key] ?? "";
+}
+
+// —— 状态栏与插件开关（写 settings，后端联动即时生效） ——
+const pluginBusy = ref("");
+
+async function togglePlugin(key: string, checked: boolean, label: string) {
+  pluginBusy.value = key;
+  try {
+    await settingsSet(key, checked ? "1" : "0");
+    const arr = overview.value?.settings as [string, string][] | undefined;
+    if (arr) {
+      const item = arr.find(([k]) => k === key);
+      if (item) item[1] = checked ? "1" : "0";
+      else arr.push([key, checked ? "1" : "0"]);
+    }
+    pushToast("success", `${label}已${checked ? "开启" : "关闭"}`);
+  } catch (err) {
+    showError(err, `${label}设置失败`);
+  } finally {
+    pluginBusy.value = "";
+  }
+}
+
+function boolSetting(key: string): boolean {
+  return (settingValue(key) || defaultFor(key)) === "1";
 }
 
 async function saveSetting(key: string, value: string) {
   saving.value = true;
   try {
     await settingsSet(key, value);
+    // 本地更新对应键值即可，避免全量重载导致界面卡顿
+    const arr = overview.value?.settings as [string, string][] | undefined;
+    if (arr) {
+      const item = arr.find(([k]) => k === key);
+      if (item) item[1] = value;
+      else arr.push([key, value]);
+    }
     pushToast("success", "设置已保存");
-    await load();
   } catch (err) {
     showError(err, "保存设置失败");
   } finally {
@@ -380,39 +417,66 @@ async function openDataDir() {
             <option value="1800">30 分钟</option>
           </select>
         </div>
-        <div class="field">
-          <label>开机自启动</label>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              :checked="autostart"
-              @change="(e: Event) => saveAutostart((e.target as HTMLInputElement).checked)"
-            />
-            系统启动后自动运行 AgkeHub（写入注册表启动项）
-          </label>
-        </div>
-        <div class="field">
-          <label>打开主程序自动加载状态栏插件</label>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              :checked="settingValue('tray_badge.enabled') === '1'"
-              @change="(e: Event) => saveSetting('tray_badge.enabled', (e.target as HTMLInputElement).checked ? '1' : '0')"
-            />
-            启动时自动显示任务栏余额徽章（悬停查看各账号额度）
-          </label>
-        </div>
-        <div class="field">
-          <label>打开主程序自动加载桌面小插件</label>
-          <label class="check-row">
-            <input
-              type="checkbox"
-              :checked="settingValue('app.auto_widget') === '1'"
-              @change="(e: Event) => saveSetting('app.auto_widget', (e.target as HTMLInputElement).checked ? '1' : '0')"
-            />
-            启动时自动显示桌面余额小插件
-          </label>
-        </div>
+        <label class="check-row" style="align-self: end; padding-bottom: 8px">
+          <input
+            type="checkbox"
+            :checked="autostart"
+            @change="(e: Event) => saveAutostart((e.target as HTMLInputElement).checked)"
+          />
+          开机自启动（写入注册表启动项）
+        </label>
+        <label class="check-row" style="align-self: end; padding-bottom: 8px">
+          <input
+            type="checkbox"
+            :checked="boolSetting('tray_badge.enabled')"
+            @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '任务栏徽章')"
+          />
+          启动时自动加载状态栏插件
+        </label>
+        <label class="check-row" style="align-self: end; padding-bottom: 8px">
+          <input
+            type="checkbox"
+            :checked="boolSetting('app.auto_widget')"
+            @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
+          />
+          启动时自动加载桌面小插件
+        </label>
+      </div>
+    </div>
+
+    <!-- 状态栏与插件 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">
+        <span>状态栏与插件</span>
+        <span class="muted">开关即时生效，无需重启应用</span>
+      </div>
+      <div class="grid-2">
+        <label class="check-row">
+          <input
+            type="checkbox"
+            :checked="boolSetting('app.tray_summary')"
+            @change="(e: Event) => togglePlugin('app.tray_summary', (e.target as HTMLInputElement).checked, '托盘悬浮余额提示')"
+          />
+          托盘悬浮余额提示（鼠标悬浮系统托盘图标查看各账号余额）
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            :checked="boolSetting('tray_badge.enabled')"
+            :disabled="pluginBusy === 'tray_badge.enabled'"
+            @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '任务栏余额徽章')"
+          />
+          任务栏余额徽章（圆环额度 + 活跃账号，悬停看详情面板）
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            :checked="boolSetting('app.auto_widget')"
+            :disabled="pluginBusy === 'app.auto_widget'"
+            @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
+          />
+          桌面余额小插件（半透明悬浮窗，可拖动、可置顶）
+        </label>
       </div>
     </div>
 
