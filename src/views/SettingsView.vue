@@ -344,30 +344,45 @@ async function openDataDir() {
       <div class="panel-title">通用设置</div>
       <div class="grid" style="grid-template-columns: repeat(2, 1fr); gap: 12px">
         <div class="field">
-          <label>最大并发数（默认 3，范围 1-64）</label>
-          <div style="display: flex; gap: 8px">
-            <input
-              class="input"
-              :value="settingValue('app.max_concurrency') || defaultFor('app.max_concurrency')"
-              @change="(e: Event) => saveSetting('app.max_concurrency', (e.target as HTMLInputElement).value)"
-            />
-          </div>
+          <label>最大并发数</label>
+          <select
+            class="input"
+            :value="settingValue('app.max_concurrency') || defaultFor('app.max_concurrency')"
+            @change="(e: Event) => saveSetting('app.max_concurrency', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="1">1</option>
+            <option value="3">3（默认）</option>
+            <option value="5">5</option>
+            <option value="10">10</option>
+            <option value="16">16</option>
+            <option value="32">32</option>
+          </select>
         </div>
         <div class="field">
-          <label>请求超时（秒，范围 1-300）</label>
-          <input
+          <label>请求超时</label>
+          <select
             class="input"
             :value="settingValue('app.timeout_seconds') || defaultFor('app.timeout_seconds')"
-            @change="(e: Event) => saveSetting('app.timeout_seconds', (e.target as HTMLInputElement).value)"
-          />
+            @change="(e: Event) => saveSetting('app.timeout_seconds', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="10">10 秒</option>
+            <option value="30">30 秒（默认）</option>
+            <option value="60">1 分钟</option>
+            <option value="120">2 分钟</option>
+          </select>
         </div>
         <div class="field">
-          <label>可重试请求最大尝试次数</label>
-          <input
+          <label>失败重试次数</label>
+          <select
             class="input"
             :value="settingValue('app.retry_max_attempts') || defaultFor('app.retry_max_attempts')"
-            @change="(e: Event) => saveSetting('app.retry_max_attempts', (e.target as HTMLInputElement).value)"
-          />
+            @change="(e: Event) => saveSetting('app.retry_max_attempts', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="1">1 次</option>
+            <option value="2">2 次</option>
+            <option value="3">3 次（默认）</option>
+            <option value="5">5 次</option>
+          </select>
         </div>
         <div class="field">
           <label>删除账号时默认保留历史记录</label>
@@ -396,12 +411,17 @@ async function openDataDir() {
           </select>
         </div>
         <div class="field">
-          <label>状态栏徽章自动刷新（秒，范围 60-3600）</label>
-          <input
+          <label>状态栏徽章自动刷新</label>
+          <select
             class="input"
             :value="settingValue('badge.refresh_secs') || defaultFor('badge.refresh_secs')"
-            @change="(e: Event) => saveSetting('badge.refresh_secs', (e.target as HTMLInputElement).value)"
-          />
+            @change="(e: Event) => saveSetting('badge.refresh_secs', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="60">1 分钟</option>
+            <option value="300">5 分钟（默认）</option>
+            <option value="600">10 分钟</option>
+            <option value="1800">30 分钟</option>
+          </select>
         </div>
         <div class="field">
           <label>桌面小组件自动刷新（秒，0 = 关闭）</label>

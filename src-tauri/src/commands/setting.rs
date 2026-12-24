@@ -23,26 +23,38 @@ pub struct SettingsOverview {
     pub platform_configs: Vec<PlatformConfigStatus>,
 }
 
+/// 读取全部设置与平台配置状态。
+/// 必须 async + spawn_blocking：config_ready() 会读 Windows 凭据管理器，
+/// 同步命令在主线程执行会卡住整个 UI（设置页"加载中"卡死的根因）。
 #[tauri::command]
-pub fn settings_get_all(state: State<'_, AppState>) -> AgResult<ApiResponse<SettingsOverview>> {
-    let settings = state.services.db.all_settings()?;
-    let mut platform_configs = Vec::new();
-    for adapter in state.registry.list() {
-        let info = adapter.info();
-        platform_configs.push(PlatformConfigStatus {
-            platform_id: info.platform_id,
-            ready: adapter.config_ready(),
-            message: if adapter.config_ready() {
-                String::new()
-            } else {
-                adapter.config_missing_message()
-            },
-        });
-    }
-    Ok(ApiResponse::ok(SettingsOverview {
-        settings,
-        platform_configs,
-    }))
+pub async fn settings_get_all(
+    state: State<'_, AppState>,
+) -> AgResult<ApiResponse<SettingsOverview>> {
+    let services = state.services.clone();
+    let registry = state.registry.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AgResult<ApiResponse<SettingsOverview>> {
+        let settings = services.db.all_settings()?;
+        let mut platform_configs = Vec::new();
+        for adapter in registry.list() {
+            let info = adapter.info();
+            let ready = adapter.config_ready();
+            platform_configs.push(PlatformConfigStatus {
+                platform_id: info.platform_id,
+                ready,
+                message: if ready {
+                    String::new()
+                } else {
+                    adapter.config_missing_message()
+                },
+            });
+        }
+        Ok(ApiResponse::ok(SettingsOverview {
+            settings,
+            platform_configs,
+        }))
+    })
+    .await
+    .map_err(|e| AgError::internal(format!("读取设置失败：{e}")))?
 }
 
 /// 修改非敏感设置（机密一律走 platform_credential_set）

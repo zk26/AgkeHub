@@ -66,74 +66,60 @@ watch(showGroupModal, (v) => {
   if (v) nextTick(() => groupNameInput.value?.focus());
 });
 
-// ============ 长按拖拽排序 ============
-const dragId = ref<string | null>(null);
-let pressTimer: number | null = null;
-let pressStart = { x: 0, y: 0 };
-let pendingId: string | null = null;
+// ============ HTML5 拖拽排序 ============
+const dragFromId = ref<string | null>(null);
 
 /** 有筛选条件时不允许拖拽（顺序持久化基于全列表） */
 function canDrag(): boolean {
   return filtered.value.length === accounts.value.length && accounts.value.length > 1;
 }
 
-function startPressDrag(e: PointerEvent, id: string) {
-  if (!canDrag()) return;
-  // 只响应鼠标左键，且不在按钮/输入框上按下
-  if (e.button !== 0) return;
-  const t = e.target as HTMLElement;
-  if (t.closest("button, input, select, label")) return;
-  pendingId = id;
-  pressStart = { x: e.clientX, y: e.clientY };
-  pressTimer = window.setTimeout(() => {
-    dragId.value = id;
-  }, 500);
-}
-
-function movePressDrag(e: PointerEvent) {
-  if (pendingId && !dragId.value) {
-    // 长按生效前移动超过阈值：取消（避免误触）
-    if (Math.abs(e.clientX - pressStart.x) + Math.abs(e.clientY - pressStart.y) > 8) {
-      if (pressTimer !== null) {
-        clearTimeout(pressTimer);
-        pressTimer = null;
-      }
-      pendingId = null;
-    }
+function onDragStart(e: DragEvent, id: string) {
+  if (!canDrag()) {
+    e.preventDefault();
     return;
   }
-  if (!dragId.value) return;
-  const tr = (e.target as HTMLElement).closest("tr[data-acc-id]") as HTMLElement | null;
-  const overId = tr?.dataset.accId;
-  if (overId && overId !== dragId.value) {
-    // 本地重排（filtered 无筛选时与 accounts 同序）
-    const ids = accounts.value.map((a) => a.id);
-    const from = ids.indexOf(dragId.value);
-    const to = ids.indexOf(overId);
-    if (from >= 0 && to >= 0 && from !== to) {
-      const [moved] = accounts.value.splice(from, 1);
-      accounts.value.splice(to, 0, moved);
-    }
+  dragFromId.value = id;
+  if (e.dataTransfer) {
+    e.dataTransfer.setData("text/plain", id);
+    e.dataTransfer.effectAllowed = "move";
   }
 }
 
-async function endPressDrag() {
-  if (pressTimer !== null) {
-    clearTimeout(pressTimer);
-    pressTimer = null;
+/** dragenter 重排：把被拖行移到目标行位置 */
+function onDragOver(overId: string) {
+  if (!dragFromId.value || overId === dragFromId.value) return;
+  const ids = accounts.value.map((a) => a.id);
+  const from = ids.indexOf(dragFromId.value);
+  const to = ids.indexOf(overId);
+  if (from >= 0 && to >= 0 && from !== to) {
+    const [moved] = accounts.value.splice(from, 1);
+    accounts.value.splice(to, 0, moved);
   }
-  const wasDragging = !!dragId.value;
-  pendingId = null;
-  dragId.value = null;
-  if (!wasDragging) return;
+}
+
+async function saveOrder() {
   try {
     await accountReorder(accounts.value.map((a) => a.id));
     pushToast("success", "账号顺序已保存");
-    await load();
   } catch (err) {
     showError(err, "保存排序失败");
+  } finally {
     await load();
   }
+}
+
+async function onDrop() {
+  if (!dragFromId.value) return;
+  dragFromId.value = null;
+  await saveOrder();
+}
+
+/** 拖动中断（松手在表格外部）也保存 */
+async function onDragEnd() {
+  if (!dragFromId.value) return;
+  dragFromId.value = null;
+  await saveOrder();
 }
 
 // ============ 账号查询频率设置（优先级高于全局刷新） ============
@@ -662,7 +648,7 @@ async function submitGroup() {
           <th>授权状态</th>
           <th>平台账号 ID</th>
           <th>启用</th>
-          <th style="width: 290px">操作</th>
+          <th style="width: 300px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -670,13 +656,17 @@ async function submitGroup() {
           v-for="a in filtered"
           :key="a.id"
           :data-acc-id="a.id"
-          :class="{ 'row-dragging': dragId === a.id }"
-          @pointerdown="startPressDrag($event, a.id)"
-          @pointermove="movePressDrag($event)"
-          @pointerup="endPressDrag"
-          @pointercancel="endPressDrag"
+          :class="{ 'row-dragging': dragFromId === a.id }"
+          @dragover.prevent="onDragOver(a.id)"
+          @drop.prevent="onDrop"
         >
-          <td class="drag-cell" title="长按此列拖动可调整账号顺序">⠿</td>
+          <td
+            class="drag-cell"
+            draggable="true"
+            title="拖动调整账号顺序（需清空筛选）"
+            @dragstart="onDragStart($event, a.id)"
+            @dragend="onDragEnd"
+          >⠿</td>
           <td>
             <div style="display: flex; align-items: center; gap: 10px">
               <PlatformLogo :platform-id="a.platform_id" :name="platformName(a.platform_id)" :size="34" />
@@ -702,28 +692,32 @@ async function submitGroup() {
             </button>
           </td>
           <td>
-            <div class="actions-row row-actions">
-              <button
-                v-if="a.platform_id !== 'trae_enterprise'"
-                class="btn btn-sm"
-                @click="startAuthorize(a)"
-              >
-                授权
-              </button>
-              <button class="btn btn-sm" @click="doValidate(a)">校验</button>
-              <button class="btn btn-sm" @click="doRefreshToken(a)">刷新Token</button>
-              <button class="btn btn-sm" @click="doDisconnect(a)">断开</button>
-              <button class="btn btn-sm" @click="doRevoke(a)">撤销</button>
-              <button
-                v-if="a.platform_id === 'trae_enterprise'"
-                class="btn btn-sm"
-                @click="traeListUsers(a)"
-              >
-                成员
-              </button>
-              <button class="btn btn-sm" @click="editing = a">编辑</button>
-              <button class="btn btn-sm" @click="openFreq(a)">频率</button>
-              <button class="btn btn-sm btn-danger" @click="doDelete(a)">删除</button>
+            <div class="row-actions">
+              <div class="actions-row">
+                <button
+                  v-if="a.platform_id !== 'trae_enterprise'"
+                  class="btn btn-sm"
+                  @click="startAuthorize(a)"
+                >
+                  授权
+                </button>
+                <button class="btn btn-sm" @click="doValidate(a)">校验</button>
+                <button class="btn btn-sm" @click="doRefreshToken(a)">刷新Token</button>
+                <button class="btn btn-sm" @click="doDisconnect(a)">断开</button>
+                <button
+                  v-if="a.platform_id === 'trae_enterprise'"
+                  class="btn btn-sm"
+                  @click="traeListUsers(a)"
+                >
+                  成员
+                </button>
+              </div>
+              <div class="actions-row">
+                <button class="btn btn-sm" @click="doRevoke(a)">撤销</button>
+                <button class="btn btn-sm" @click="editing = a">编辑</button>
+                <button class="btn btn-sm" @click="openFreq(a)">频率</button>
+                <button class="btn btn-sm btn-danger" @click="doDelete(a)">删除</button>
+              </div>
             </div>
           </td>
         </tr>

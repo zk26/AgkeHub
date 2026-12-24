@@ -192,6 +192,11 @@ fn reload(st: &mut BadgeState) {
         .db
         .get_setting(REFRESHED_KEY)
         .unwrap_or_else(|| "--:--".to_string());
+    badge_log(&format!(
+        "reload 完成：{} 个账号，活跃 {}",
+        st.rows.len(),
+        st.active_id
+    ));
 }
 
 fn active_row<'a>(st: &'a BadgeState) -> Option<&'a BadgeRow> {
@@ -443,6 +448,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
     // 首次立即刷新一轮积分（徽章刚开启，保证数据新鲜 + 确定活跃账号）
     spawn_refresh(app.clone(), hwnd.0 as isize);
 
+    badge_log("进入消息循环");
     let mut msg = Default::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
@@ -455,12 +461,14 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
 /// 强制刷新一轮积分（复用批量链路），完成后通知重载；同时记录刷新时间
 unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) {
     tauri::async_runtime::spawn(async move {
+        badge_log("积分刷新开始");
         let st = app.state::<AppState>();
         let svc = st.services.clone();
         let mut filter = AccountFilter::default();
         filter.enabled = Some(true);
         let accounts = svc.db.list_accounts(&filter).unwrap_or_default();
         let _ = crate::commands::credit::run_batch_refresh(&svc, &st.registry, accounts, None).await;
+        badge_log("积分刷新完成");
         let now = chrono::Local::now();
         let _ = svc.db.set_setting(REFRESHED_KEY, &now.format("%H:%M:%S").to_string());
         let _ = svc.db.set_setting(REFRESHED_AT_KEY, &now.timestamp().to_string());
@@ -506,6 +514,7 @@ unsafe fn badge_wndproc_inner(
                 let st = &mut *ptr;
                 if !st.hover {
                     st.hover = true;
+                    badge_log("hover：reload + 显示面板");
                     // 显示面板
                     let panel = PANEL_HWND.load(Ordering::Relaxed);
                     if panel != 0 {
@@ -721,7 +730,10 @@ unsafe fn panel_wndproc_inner(
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     let badge = BADGE_HWND.load(Ordering::Relaxed);
                     if badge != 0 {
-                        (*(GetWindowLongPtrW(HWND(badge as *mut _), GWLP_USERDATA) as *mut BadgeState)).hover = false;
+                        let bp = GetWindowLongPtrW(HWND(badge as *mut _), GWLP_USERDATA);
+                        if bp != 0 {
+                            (*(bp as *mut BadgeState)).hover = false;
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -830,6 +842,7 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
 // ============ 面板绘制（图三排版） ============
 
 unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
+    badge_log("paint_panel 开始");
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -1135,6 +1148,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     // 兜底：窗口比内容矮时裁剪提示（调试期用）
     let _ = (h, foot_h);
     EndPaint(hwnd, &ps);
+    badge_log("paint_panel 完成");
 }
 
 use crate::widget_native::fill;

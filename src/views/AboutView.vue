@@ -9,7 +9,7 @@ import sponsorQr from "../assets/sponsor-qr.jpg";
 import stickerFuture from "../assets/art/sticker-future.png";
 import stickerWidget from "../assets/art/sticker-widget-girl.jpg";
 
-const APP_VERSION = "2.0.6";
+const APP_VERSION = "2.0.7";
 const AUTHOR = "ikee002";
 const HOMEPAGE = "https://ikee002.top";
 const REPO = "zk26/AgkeHub";

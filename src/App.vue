@@ -116,7 +116,7 @@ void invoke;
       <button class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : '点击查看关于页'" @click="goAbout">
         <span class="footer-title">多平台 AI 账号管理中心</span>
         <span class="ver-chip" :class="{ 'has-update': updateAvailable }">
-          {{ updateAvailable ? `v${updateLatestVersion}` : "v2.0.6" }}
+          {{ updateAvailable ? `v${updateLatestVersion}` : "v2.0.7" }}
         </span>
       </button>
     </aside>

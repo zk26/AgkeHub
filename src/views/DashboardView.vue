@@ -234,11 +234,10 @@ function showTrendTip(p: { title: string; cx: number; cy: number }, e: MouseEven
   const vb = svgEl.viewBox.baseVal;
   const sx = vb.width ? box.width / vb.width : 1;
   const sy = vb.height ? box.height / vb.height : 1;
-  trendHover.value = {
-    x: p.cx * sx + 12,
-    y: p.cy * sy - 12,
-    title: p.title,
-  };
+  // 悬浮框限制在图内（宽约 130px）
+  const x = Math.min(p.cx * sx + 12, box.width - 140);
+  const y = Math.max(p.cy * sy - 14, 4);
+  trendHover.value = { x, y, title: p.title };
 }
 
 onMounted(async () => {  void load();
