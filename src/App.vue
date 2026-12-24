@@ -140,7 +140,7 @@ void invoke;
       <div class="sidebar-illus">
         <Illustration compact />
       </div>
-      <div class="sidebar-footer">多平台 AI 账号管理中心<br />v2.0.1</div>
+      <div class="sidebar-footer">多平台 AI 账号管理中心<br />v2.0.4</div>
     </aside>
 
     <div class="main-area">

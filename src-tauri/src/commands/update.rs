@@ -10,7 +10,23 @@ const DEFAULT_REPO: &str = "zk26/AgkeHub";
 const GITEE_REPO: &str = "ikee002/AgkeHub";
 const CHECK_TIMEOUT_SECS: u64 = 8;
 
-#[derive(Debug, Deserialize)]
+/// 更新源列表：GitHub 官方 + 常见 GitHub 代理 + Gitee 镜像，并发竞速先到先用
+fn candidate_urls() -> Vec<(String, &'static str)> {
+    let gh_api = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/latest");
+    vec![
+        (gh_api.clone(), "github"),
+        // GitHub API 代理（国内常用加速前缀，直接前缀拼接）
+        (format!("https://ghfast.top/{gh_api}"), "ghfast"),
+        (format!("https://gh-proxy.com/{gh_api}"), "ghproxy"),
+        // Gitee 镜像（国内直连最快）
+        (
+            format!("https://gitee.com/api/v5/repos/{GITEE_REPO}/releases/latest"),
+            "gitee",
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GhRelease {
     tag_name: String,
     html_url: Option<String>,
@@ -82,38 +98,33 @@ async fn fetch_latest(svc: &Services, url: &str) -> AgResult<GhRelease> {
         .map_err(|e| AgError::internal(format!("解析 Release 信息失败：{e}")))
 }
 
-/// 并发探测 GitHub 官方源与 Gitee 镜像，先成功返回的源胜出；
-/// 先完成的源若失败（网络错误/无发布），继续等待另一个源的结果。
-async fn race_latest(svc: &Services) -> AgResult<(GhRelease, &'static str)> {
-    let github_url = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/latest");
-    let gitee_url = format!("https://gitee.com/api/v5/repos/{GITEE_REPO}/releases/latest");
-    let gh_fut = fetch_latest(svc, &github_url);
-    let ge_fut = fetch_latest(svc, &gitee_url);
-    let mut gh_pin = std::pin::pin!(gh_fut);
-    let mut ge_pin = std::pin::pin!(ge_fut);
-    let mut gh_done = false;
-    let mut ge_done = false;
-    loop {
-        tokio::select! {
-            r = &mut gh_pin, if !gh_done => {
-                gh_done = true;
-                if let Ok(rel) = r {
-                    return Ok((rel, "github"));
-                }
-            }
-            r = &mut ge_pin, if !ge_done => {
-                ge_done = true;
-                if let Ok(rel) = r {
-                    return Ok((rel, "gitee"));
-                }
-            }
-            else => {
-                return Err(AgError::internal(
-                    "检查更新失败：GitHub 与 Gitee 镜像均无法访问（或两源均无 Release），请检查网络后重试",
-                ));
-            }
+/// 并发探测所有更新源（GitHub 官方 / ghfast 代理 / gh-proxy 代理 / Gitee 镜像），
+/// 按优先级取首个成功源：Gitee（国内下载最快）> GitHub 官方 > 代理镜像。
+async fn race_latest(
+    svc: &std::sync::Arc<Services>,
+) -> AgResult<(GhRelease, &'static str)> {
+    let mut tasks = Vec::new();
+    for (url, name) in candidate_urls() {
+        let svc2 = svc.clone();
+        tasks.push(tokio::spawn(async move {
+            let r = fetch_latest(&svc2, &url).await;
+            (name, r)
+        }));
+    }
+    let mut results: Vec<(&'static str, AgResult<GhRelease>)> = Vec::new();
+    for t in tasks {
+        if let Ok((name, r)) = t.await {
+            results.push((name, r));
         }
     }
+    for prefer in ["gitee", "github", "ghfast", "ghproxy"] {
+        if let Some((_, Ok(rel))) = results.iter().find(|(n, _)| *n == prefer) {
+            return Ok((rel.clone(), prefer));
+        }
+    }
+    Err(AgError::internal(
+        "检查更新失败：GitHub、代理与 Gitee 镜像均无法访问（或各源均无 Release），请检查网络后重试",
+    ))
 }
 
 /// 检查更新：双源竞速取最快响应，release_url 指向胜出源（Gitee 源国内下载更快）

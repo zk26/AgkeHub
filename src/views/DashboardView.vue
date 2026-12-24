@@ -127,12 +127,12 @@ const trendChart = computed(() => {
     return d.trim();
   };
 
-  const dots = (vals: (number | null)[]) =>
+  const dots = (vals: (number | null)[], label: string) =>
     vals
       .map((v, i) =>
         v == null
           ? null
-          : { cx: x(i), cy: y(v), title: `${t.days[i]}：${v.toFixed(2)}` },
+          : { cx: x(i), cy: y(v), title: `${label} · ${t.days[i]}：${v.toFixed(2)}` },
       )
       .filter(Boolean) as { cx: number; cy: number; title: string }[];
 
@@ -156,7 +156,7 @@ const trendChart = computed(() => {
     name: trendAccountName(s.account_id),
     color: SERIES_COLORS[idx % SERIES_COLORS.length],
     d: line(s.values),
-    dots: dots(s.values),
+    dots: dots(s.values, trendAccountName(s.account_id)),
   }));
 
   return {
@@ -165,7 +165,7 @@ const trendChart = computed(() => {
     yTicks,
     xLabels,
     totalD: line(t.total),
-    totalDots: dots(t.total),
+    totalDots: dots(t.total, "全部账号总和"),
     series,
   };
 });
@@ -549,6 +549,12 @@ onMounted(load);
           />
           <template v-for="s in trendChart.series" :key="'g' + s.name">
             <circle
+              v-for="(p, i) in s.dots" :key="'sh' + i"
+              :cx="p.cx" :cy="p.cy" r="10" fill="transparent"
+            >
+              <title>{{ p.title }}</title>
+            </circle>
+            <circle
               v-for="(p, i) in s.dots" :key="'sd' + i"
               :cx="p.cx" :cy="p.cy" r="2.6" :fill="s.color"
             >
@@ -560,12 +566,14 @@ onMounted(load);
             :d="trendChart.totalD" fill="none" stroke="var(--accent)" stroke-width="2.6"
             stroke-linecap="round" stroke-linejoin="round"
           />
-          <circle
-            v-for="(p, i) in trendChart.totalDots" :key="'td' + i"
-            :cx="p.cx" :cy="p.cy" r="3.4" fill="var(--accent)"
-          >
-            <title>{{ p.title }}</title>
-          </circle>
+          <template v-for="(p, i) in trendChart.totalDots" :key="'tg' + i">
+            <circle :cx="p.cx" :cy="p.cy" r="10" fill="transparent">
+              <title>{{ p.title }}</title>
+            </circle>
+            <circle :cx="p.cx" :cy="p.cy" r="3.4" fill="var(--accent)">
+              <title>{{ p.title }}</title>
+            </circle>
+          </template>
         </svg>
       </template>
     </div>

@@ -133,6 +133,25 @@ pub async fn post_json<T: DeserializeOwned>(
     body: &serde_json::Value,
     platform_id: &str,
 ) -> AgResult<T> {
+    let (value, status) = post_json_raw(svc, url, headers, body, platform_id).await?;
+    if !status.is_success() {
+        return Err(status_error(status, Some(platform_id.to_string())));
+    }
+    serde_json::from_value::<T>(value).map_err(|e| {
+        AgError::new(ErrorCode::InvalidResponse, format!("响应 JSON 解析失败：{e}"))
+            .with_platform(platform_id)
+    })
+}
+
+/// 宽松版 POST：不做 ensure_ok 拦截，返回（解析出的 JSON, HTTP 状态码），
+/// 由调用方解释非 200 响应（如 workbuddy 签到 400 + 业务码 10001 幂等）。
+pub async fn post_json_raw(
+    svc: &Services,
+    url: &str,
+    headers: &[(String, String)],
+    body: &serde_json::Value,
+    platform_id: &str,
+) -> AgResult<(serde_json::Value, StatusCode)> {
     let mut b = svc.http.post(url);
     for (k, v) in headers {
         b = b.header(k, v);
@@ -142,10 +161,18 @@ pub async fn post_json<T: DeserializeOwned>(
         .send()
         .await
         .map_err(|e| AgError::from(e).with_platform(platform_id))?;
-    let resp = ensure_ok(svc, resp, platform_id).await?;
-    resp.json::<T>()
+    let status = resp.status();
+    let value: serde_json::Value = resp
+        .json()
         .await
-        .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("响应 JSON 解析失败：{e}")).with_platform(platform_id))
+        .map_err(|e| {
+            AgError::new(
+                ErrorCode::InvalidResponse,
+                format!("响应 JSON 解析失败（HTTP {status}）：{e}"),
+            )
+            .with_platform(platform_id)
+        })?;
+    Ok((value, status))
 }
 
 /// 表单 POST（OAuth Token 接口）
@@ -179,6 +206,25 @@ fn status_error(status: StatusCode, platform: Option<String>) -> AgError {
         err = err.with_platform(p);
     }
     err
+}
+
+/// 公开版：非成功状态 → 统一错误，可附带响应 body 里的提示（如平台 msg）
+pub fn status_error_for(status: StatusCode, platform: &str, extra: &str) -> AgError {
+    let mut err = match status {
+        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
+        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
+        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
+        _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
+    };
+    if !extra.is_empty() {
+        err = match err {
+            mut e => {
+                e.message = format!("{}：{extra}", e.message);
+                e
+            }
+        };
+    }
+    err.with_platform(platform)
 }
 
 /// 构造 GET 请求（供 send_with_retry 使用）

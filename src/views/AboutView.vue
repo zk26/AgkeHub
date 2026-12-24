@@ -8,7 +8,7 @@ import sponsorQr from "../assets/sponsor-qr.jpg";
 import stickerFuture from "../assets/art/sticker-future.png";
 import stickerWidget from "../assets/art/sticker-widget-girl.jpg";
 
-const APP_VERSION = "2.0.3";
+const APP_VERSION = "2.0.4";
 const AUTHOR = "ikee002";
 const HOMEPAGE = "https://ikee002.top";
 const REPO = "zk26/AgkeHub";
@@ -16,6 +16,19 @@ const REPO_URL = `https://github.com/${REPO}`;
 
 const checking = ref(false);
 const updateModal = ref(false);
+
+/** 更新来源标签（后端源标识 → 用户可读文案） */
+function sourceLabel(s: string): string {
+  switch (s) {
+    case "gitee":
+      return "来源：Gitee 镜像（国内快）";
+    case "ghfast":
+    case "ghproxy":
+      return "来源：GitHub 代理加速";
+    default:
+      return "来源：GitHub";
+  }
+}
 const updateInfo = ref<{
   latest_version: string;
   release_url: string;
@@ -103,7 +116,7 @@ async function copySponsor() {
       <span class="badge badge-warn">新版本 v{{ updateInfo.latest_version }}</span>
       <span class="muted">当前 v{{ APP_VERSION }}</span>
       <span v-if="updateInfo.source" class="badge badge-muted" style="margin-left: auto">
-        {{ updateInfo.source === "gitee" ? "来源：Gitee 镜像（国内快）" : "来源：GitHub" }}
+        {{ sourceLabel(updateInfo.source) }}
       </span>
     </div>
     <pre v-if="updateInfo.release_notes" class="about-notes">{{ updateInfo.release_notes }}</pre>

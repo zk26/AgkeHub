@@ -542,18 +542,60 @@ impl PlatformAdapter for WorkBuddyAdapter {
 
     async fn execute_checkin(&self, account_id: &str) -> AgResult<CheckinRecord> {
         let bundle = self.load_token(account_id)?;
-        let resp = self
-            .billing_post(
-                account_id,
-                "/v2/billing/meter/daily-checkin",
-                &bundle,
-                &serde_json::json!({}),
-            )
-            .await?;
+        // 签到接口对"今日已签/企业账号不支持"返回 HTTP 400 + 业务码 10001，
+        // 必须拿原始响应自行解释，不能在 HTTP 层 ensure_ok 直接拦截
+        let region = Self::region_of(&bundle);
+        let (billing, _chat, _) = Self::domains(region);
+        let url = format!("{billing}/v2/billing/meter/daily-checkin");
+        let headers = Self::billing_headers(&bundle, region);
+        let (resp, status) =
+            crate::services::http::post_json_raw(&self.services, &url, &headers, &serde_json::json!({}), "workbuddy")
+                .await
+                .map_err(|e| e.with_account(account_id))?;
         let code = resp.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        let body_msg = resp
+            .get("msg")
+            .or_else(|| resp.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
         let credit = Self::as_f64(Self::field(&resp, &data, &["credit"]));
         let streak = Self::as_f64(Self::field(&resp, &data, &["streak_days", "streakDays"]));
+
+        // 幂等码：HTTP 200 下的 10001/1001，或 HTTP 400 + 10001（今日已签/账号不适用）
+        if !status.is_success() {
+            if status.as_u16() == 400 && (code == 10001 || code == 1001) {
+                let (status_str, reward) = if body_msg.contains("已签到") {
+                    ("success", Some("当日已签到（平台幂等）".to_string()))
+                } else {
+                    ("skipped", Some(format!("账号不适用签到（平台提示：{body_msg}）")))
+                };
+                logger::log_event(
+                    &self.services,
+                    "info",
+                    "checkin",
+                    &format!("WorkBuddy 签到幂等处理（HTTP 400 code=10001）：{body_msg}"),
+                    Some("workbuddy"),
+                    Some(account_id),
+                );
+                return Ok(CheckinRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    account_id: account_id.to_string(),
+                    platform_id: "workbuddy".to_string(),
+                    checkin_date: today_date(),
+                    status: status_str.to_string(),
+                    reward,
+                    operation_type: CHECKIN_OP_API.to_string(),
+                    verified: true,
+                    source: "platform_api".to_string(),
+                    created_at: now_rfc3339(),
+                });
+            }
+            // 其余非成功状态沿用统一映射（401/403/429…）
+            return Err(crate::services::http::status_error_for(status, "workbuddy", &body_msg)
+                .with_account(account_id));
+        }
 
         // 10001/1001 = 今日已签（幂等成功）；1002 无资格；1003 活动结束
         let (status, reward) = match code {
