@@ -143,6 +143,23 @@ export interface TaskRecord {
   finished_at: string | null;
 }
 
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  task_type: string;
+  schedule_kind: "daily" | "interval";
+  schedule_time: string | null;
+  interval_minutes: number | null;
+  account_ids: string | null;
+  platform_ids: string | null;
+  enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_result: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface TaskLogEntry {
   id: number;
   task_id: string;

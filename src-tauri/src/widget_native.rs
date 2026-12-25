@@ -40,10 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
     GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    LWA_ALPHA, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LWA_ALPHA, MINMAXINFO, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // 必须是 static：const 原子量每次使用都是新的临时值，存进去会立即丢失
@@ -51,12 +51,18 @@ static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 应用图标（构建期内嵌，用于悬浮窗标题栏 logo）
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 const POS_KEY: &str = "widget.pos";
+/// 用户自定义尺寸（"宽,高" 逻辑像素）；无 = 默认尺寸
+const SIZE_KEY: &str = "widget.size";
 const TIMER_RELOAD: usize = 1;
 /// 积分自动刷新 tick（60s）：距上次刷新超过 widget.refresh_secs 才触发（0 = 关闭）
 const TIMER_AUTOREFRESH: usize = 2;
 const WM_RELOAD_DONE: u32 = WM_APP + 1;
+/// 还原默认尺寸（设置页按钮触发）
+const WM_RESET_SIZE: u32 = WM_APP + 2;
 /// WM_MOUSELEAVE（windows-rs 归在 Win32_UI_Controls，为避免引入额外 feature 直接写值）
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+/// 边框拖拽命中宽度（逻辑像素）
+const RESIZE_GRIP: i32 = 6;
 
 // 悬停目标
 const HOVER_NONE: u8 = 0;
@@ -76,6 +82,21 @@ pub fn notify_widget_reload() {
             let _ = PostMessageW(
                 Some(HWND(hwnd as *mut _)),
                 WM_RELOAD_DONE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// 还原小组件默认大小（清空自定义尺寸并立即生效）
+pub fn reset_size_impl() {
+    let hwnd = WIDGET_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_RESET_SIZE,
                 WPARAM(0),
                 LPARAM(0),
             );
@@ -180,14 +201,17 @@ pub(crate) fn theme_palette(id: &str) -> WidgetTheme {
 // 96dpi 基准尺寸
 const W_BASE: i32 = 296;
 const TITLE_H: i32 = 36;
-const ROW_H: i32 = 26;
+const ROW_H: i32 = 24;
 const SECTION_H: i32 = 22;
 const FOOT_H: i32 = 42;
 const PAD: i32 = 10;
-const MAX_PLATFORM_ROWS: usize = 6;
-const MAX_EXTERNAL_ROWS: usize = 4;
-const NAME_COL_W: i32 = 170;
-const VALUE_COL_W: i32 = 100;
+const ROW_GAP: i32 = 2;
+/// 默认可见行数（默认窗口容量；拖大后按高度动态增加）
+const DEFAULT_MAX_PLATFORM_ROWS: usize = 8;
+const DEFAULT_MAX_EXTERNAL_ROWS: usize = 5;
+/// 紧凑布局：名字列收窄，积分列紧随其后，消除名字与积分之间的大空白
+const NAME_COL_W: i32 = 112;
+const VALUE_COL_W: i32 = 78;
 
 struct WidgetState {
     app: AppHandle,
@@ -224,6 +248,9 @@ struct WidgetState {
     btn_pin: RECT,
     btn_main: RECT,
     btn_close: RECT,
+    /// 用户自定义尺寸（逻辑像素）；0 = 跟随默认/内容
+    custom_w: i32,
+    custom_h: i32,
 }
 
 /// 解码后的 logo 位图
@@ -398,58 +425,131 @@ pub(crate) fn make_font(dpi: u32, height: i32, bold: bool) -> HFONT {
     }
 }
 
-fn content_height(st: &WidgetState) -> i32 {
+/// 分组纵向占用：分组标题 + 行卡片（含行间距）+ 可能的“更多”提示行
+fn section_height(count: usize, max: usize, row_h: i32, gap: i32, sec_h: i32, half: i32) -> i32 {
+    if count == 0 {
+        sec_h + row_h + half
+    } else {
+        let shown = count.min(max) as i32;
+        let extra = i32::from(count > max);
+        sec_h + shown * (row_h + gap) + extra * row_h + half
+    }
+}
+
+/// 每行占位（含行间距）
+fn row_slot(dpi: u32) -> i32 {
+    scale(ROW_H + ROW_GAP, dpi)
+}
+
+/// 默认/最小尺寸下两组的可见行数
+fn default_max_rows() -> (usize, usize) {
+    (DEFAULT_MAX_PLATFORM_ROWS, DEFAULT_MAX_EXTERNAL_ROWS)
+}
+
+/// 由窗口高度推导两组可见行数（拖大后显示更多；两组按 3:2 分配行槽）
+fn visible_maxes(st: &WidgetState, win_h: i32) -> (usize, usize) {
     let dpi = st.dpi;
     let row_h = scale(ROW_H, dpi);
-    let gap = scale(3, dpi);
+    let gap = scale(ROW_GAP, dpi);
     let sec_h = scale(SECTION_H, dpi);
     let pad = scale(PAD, dpi);
     let half = pad / 2;
     let title_h = scale(TITLE_H, dpi);
+    // 固定骨架：标题 + 更新行 + 底栏 + 上下留白 + 两个分组头/尾 + 各预留一行“更多”提示
+    let fixed = half
+        + title_h
+        + sec_h
+        + scale(FOOT_H, dpi)
+        + half
+        + (sec_h + half) * 2
+        + row_h * 2;
+    let avail = (win_h - fixed).max(row_slot(dpi) * 2);
+    let total_slots = (avail / row_slot(dpi)) as usize;
+    let n_p = st.platform.len();
+    let n_e = st.external.len();
+    if n_p + n_e <= total_slots {
+        return (n_p, n_e);
+    }
+    let (dp, de) = default_max_rows();
+    // 至少保住默认下限，多余行槽按 3:2 倾斜给平台区
+    let mut max_p = (total_slots * 3 / 5).max(dp).min(n_p);
+    if max_p + de > total_slots && total_slots > de {
+        max_p = (total_slots - de).min(n_p);
+    }
+    let max_e = (total_slots.saturating_sub(max_p)).max(2).min(n_e);
+    (max_p, max_e)
+}
 
-    // 与 paint() 的纵向排布严格一致：标题 + 两个分组（点题 + 行卡片 + 行间距）+ 更新行 + 按钮
-    let section = |count: usize, max: usize| -> i32 {
-        if count == 0 {
-            sec_h + row_h + half
-        } else {
-            let shown = count.min(max) as i32;
-            let extra = i32::from(count > max);
-            sec_h + shown * (row_h + gap) + extra * row_h + half
-        }
-    };
-
+/// 默认高度：按数据量收缩，但不超过默认行数上限（与 paint() 纵向排布严格一致）
+fn default_height(st: &WidgetState) -> i32 {
+    let dpi = st.dpi;
+    let row_h = scale(ROW_H, dpi);
+    let gap = scale(ROW_GAP, dpi);
+    let sec_h = scale(SECTION_H, dpi);
+    let pad = scale(PAD, dpi);
+    let half = pad / 2;
+    let title_h = scale(TITLE_H, dpi);
+    let (max_p, max_e) = default_max_rows();
     half + title_h
-        + section(st.platform.len(), MAX_PLATFORM_ROWS)
-        + section(st.external.len(), MAX_EXTERNAL_ROWS)
+        + section_height(st.platform.len(), max_p, row_h, gap, sec_h, half)
+        + section_height(st.external.len(), max_e, row_h, gap, sec_h, half)
         + sec_h
         + scale(FOOT_H, dpi)
         + half
 }
 
+/// 当前窗口高度：用户自定义优先，否则按内容收缩
+fn content_height(st: &WidgetState) -> i32 {
+    if st.custom_h > 0 {
+        st.custom_h
+    } else {
+        default_height(st)
+    }
+}
+
+/// 当前窗口宽度（逻辑像素）
+fn content_width(st: &WidgetState) -> i32 {
+    if st.custom_w > 0 {
+        st.custom_w
+    } else {
+        W_BASE
+    }
+}
+
 /// 两个分组在客户区的 y 区间 (平台 top/bottom, 工具 top/bottom)，滚轮命中测试用。
-/// 纵向排布与 content_height() 严格一致。
+/// 纵向排布与 paint() 严格一致。
 fn section_ranges(st: &WidgetState) -> (i32, i32, i32, i32) {
     let dpi = st.dpi;
     let row_h = scale(ROW_H, dpi);
-    let gap = scale(3, dpi);
+    let gap = scale(ROW_GAP, dpi);
+    let sec_h = scale(SECTION_H, dpi);
+    let half = scale(PAD, dpi) / 2;
+    let title_h = scale(TITLE_H, dpi);
+    let win_h = content_height(st);
+    let (max_p, max_e) = visible_maxes(st, win_h);
+    let p_top = half + title_h;
+    let p_h = section_height(st.platform.len(), max_p, row_h, gap, sec_h, half);
+    let e_top = p_top + p_h;
+    let e_h = section_height(st.external.len(), max_e, row_h, gap, sec_h, half);
+    (p_top, p_top + p_h, e_top, e_top + e_h)
+}
+
+/// 最小窗口尺寸（逻辑像素）：默认尺寸即最小尺寸
+fn min_size(dpi: u32) -> (i32, i32) {
+    let row_h = scale(ROW_H, dpi);
+    let gap = scale(ROW_GAP, dpi);
     let sec_h = scale(SECTION_H, dpi);
     let pad = scale(PAD, dpi);
     let half = pad / 2;
-    let title_h = scale(TITLE_H, dpi);
-    let section = |count: usize, max: usize| -> i32 {
-        if count == 0 {
-            sec_h + row_h + half
-        } else {
-            let shown = count.min(max) as i32;
-            let extra = i32::from(count > max);
-            sec_h + shown * (row_h + gap) + extra * row_h + half
-        }
-    };
-    let p_top = half + title_h;
-    let p_h = section(st.platform.len(), MAX_PLATFORM_ROWS);
-    let e_top = p_top + p_h;
-    let e_h = section(st.external.len(), MAX_EXTERNAL_ROWS);
-    (p_top, p_top + p_h, e_top, e_top + e_h)
+    let (max_p, max_e) = default_max_rows();
+    let h = half
+        + scale(TITLE_H, dpi)
+        + section_height(max_p, max_p, row_h, gap, sec_h, half)
+        + section_height(max_e, max_e, row_h, gap, sec_h, half)
+        + sec_h
+        + scale(FOOT_H, dpi)
+        + half;
+    (W_BASE, h)
 }
 
 /// 从 DB 读取最新快照（微秒级，不触网）；同时同步主题配色。
@@ -519,28 +619,32 @@ fn reload(st: &mut WidgetState) -> bool {
             if !a.widget_visible {
                 continue;
             }
-            if let Ok(Some(c)) = st.svc.db.credit_by_account(&a.id) {
-                if let Some(avail) = c.available_credits {
-                    platform.push((a.account_name, format_num(avail, &c.unit), a.platform_id.clone()));
+            // 无积分快照也显示（按 0 占位），避免账号“消失”
+            let val = match st.svc.db.credit_by_account(&a.id) {
+                Ok(Some(c)) => {
+                    let avail = c.available_credits.unwrap_or(0.0);
+                    format_num(avail, &c.unit)
                 }
-            }
+                _ => "0".to_string(),
+            };
+            platform.push((a.account_name, val, a.platform_id.clone()));
         }
     }
     let mut external = Vec::new();
     if let Ok(entries) = st.svc.db.external_entries_with_balance() {
         for (e, bal, _at) in entries {
             if e.enabled {
-                if let Some(b) = bal {
-                    external.push((e.name, format_num(b, &e.currency), String::new()));
-                }
+                let b = bal.unwrap_or(0.0);
+                external.push((e.name, format_num(b, &e.currency), String::new()));
             }
         }
     }
     st.platform = platform;
     st.external = external;
     // 数据行数可能减少，滚动偏移收紧到有效范围
-    st.scroll_p = st.scroll_p.min(st.platform.len().saturating_sub(MAX_PLATFORM_ROWS));
-    st.scroll_e = st.scroll_e.min(st.external.len().saturating_sub(MAX_EXTERNAL_ROWS));
+    let (_mp, _me) = visible_maxes(st, content_height(st));
+    st.scroll_p = st.scroll_p.min(st.platform.len().saturating_sub(_mp));
+    st.scroll_e = st.scroll_e.min(st.external.len().saturating_sub(_me));
     // 数据指纹：主题/透明度/置顶/背景图/行数据全部纳入，未变则跳过重绘
     let th = &st.theme;
     let mut sig = format!(
@@ -674,20 +778,67 @@ pub(crate) fn logo_key(platform_id: &str) -> Option<&'static str> {
     }
 }
 
-/// 按内容行数调整窗口高度（仅在变化时调用，避免闪烁）
+/// 主题贴纸缓存（悬浮面板圆环中心用，与前端 Illustration 主题映射一致）
+pub(crate) fn theme_stickers() -> &'static HashMap<String, LogoBitmap> {
+    static STICKERS: OnceLock<HashMap<String, LogoBitmap>> = OnceLock::new();
+    STICKERS.get_or_init(|| {
+        let mut m = HashMap::new();
+        let entries: &[(&str, &[u8])] = &[
+            ("neon", include_bytes!("../assets/sticker-neon.png").as_slice()),
+            ("fire", include_bytes!("../assets/sticker-fire.png").as_slice()),
+            ("kmi", include_bytes!("../assets/sticker-kmi.png").as_slice()),
+            ("tech", include_bytes!("../assets/sticker-tech.png").as_slice()),
+            ("minimal", include_bytes!("../assets/sticker-minimal.png").as_slice()),
+            ("forest", include_bytes!("../assets/sticker-forest.png").as_slice()),
+            ("gold", include_bytes!("../assets/sticker-gold.png").as_slice()),
+        ];
+        for (k, bytes) in entries {
+            if let Some(bmp) = decode_bg_png(bytes) {
+                m.insert((*k).to_string(), bmp);
+            }
+        }
+        m
+    })
+}
+
+/// 主题 id → 贴纸缓存键（与前端 THEME_STICKERS 一致）
+pub(crate) fn theme_sticker_key(theme_id: &str) -> &'static str {
+    match theme_id {
+        "fire" | "ember" => "fire",
+        "cute" => "kmi",
+        "tech" => "tech",
+        "minimal" => "minimal",
+        "forest" => "forest",
+        "gold" => "gold",
+        _ => "neon",
+    }
+}
+
+/// 按内容/自定义尺寸调整窗口大小（仅在变化时调用，避免闪烁）
 unsafe fn resize_to_content(hwnd: HWND, st: &WidgetState) {
-    let want = content_height(st);
+    let want_w = scale(content_width(st), st.dpi);
+    let want_h = content_height(st);
     let mut rc = RECT::default();
-    if GetClientRect(hwnd, &mut rc).is_ok() && rc.bottom != want {
+    if GetClientRect(hwnd, &mut rc).is_ok() && (rc.right != want_w || rc.bottom != want_h) {
         let _ = SetWindowPos(
             hwnd,
             None,
             0,
             0,
-            scale(W_BASE, st.dpi),
-            want,
+            want_w,
+            want_h,
             SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
         );
+    }
+}
+
+/// 持久化自定义尺寸（逻辑像素）
+fn save_size(hwnd: HWND, st: &WidgetState) {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+        let w = (r.right - r.left) * 96 / st.dpi.max(96) as i32;
+        let h = (r.bottom - r.top) * 96 / st.dpi.max(96) as i32;
+        let _ = st.svc.db.set_setting(SIZE_KEY, &format!("{w},{h}"));
     }
 }
 
@@ -759,6 +910,15 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         .get_setting(TOPMOST_KEY)
         .map(|s| s != "0")
         .unwrap_or(true);
+    // 用户自定义尺寸（"宽,高" 逻辑像素）；无效则用默认
+    let (custom_w, custom_h) = svc
+        .db
+        .get_setting(SIZE_KEY)
+        .and_then(|s| {
+            s.split_once(',')
+                .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+        })
+        .unwrap_or((0, 0));
     let state = Box::new(WidgetState {
         app,
         svc,
@@ -785,6 +945,8 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         btn_pin: Default::default(),
         btn_main: Default::default(),
         btn_close: Default::default(),
+        custom_w,
+        custom_h,
     });
 
     // 初始位置：上次保存的位置；否则主屏工作区右上角
@@ -799,8 +961,8 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         y = sy;
         has_saved = true;
     }
-    let w0 = scale(W_BASE, dpi);
-    let h0 = scale(320, dpi);
+    let w0 = scale(content_width(&state), dpi);
+    let h0 = content_height(&state);
     if !has_saved {
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(
@@ -903,12 +1065,44 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
     match msg {
         WM_NCHITTEST => {
-            // 标题栏（除关闭按钮外）交给系统拖动，其余按客户区处理
             let mut pt = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(hwnd, &mut pt);
             if !ptr.is_null() {
                 let st = &*ptr;
+                // 边框拖拽调大小（最小值 = 默认尺寸）
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let grip = scale(RESIZE_GRIP, st.dpi);
+                let on_l = pt.x <= grip;
+                let on_r = pt.x >= rc.right - grip;
+                let on_t = pt.y <= grip;
+                let on_b = pt.y >= rc.bottom - grip;
+                if on_t && on_l {
+                    return LRESULT(13); // HTTOPLEFT
+                }
+                if on_t && on_r {
+                    return LRESULT(14); // HTTOPRIGHT
+                }
+                if on_b && on_l {
+                    return LRESULT(16); // HTBOTTOMLEFT
+                }
+                if on_b && on_r {
+                    return LRESULT(17); // HTBOTTOMRIGHT
+                }
+                if on_l {
+                    return LRESULT(10); // HTLEFT
+                }
+                if on_r {
+                    return LRESULT(11); // HTRIGHT
+                }
+                if on_t {
+                    return LRESULT(12); // HTTOP
+                }
+                if on_b {
+                    return LRESULT(15); // HTBOTTOM
+                }
+                // 标题栏（除关闭按钮外）交给系统拖动，其余按客户区处理
                 if pt.y < scale(TITLE_H, st.dpi) {
                     let c = &st.btn_close;
                     let inside_close = pt.x >= c.left && pt.x <= c.right;
@@ -918,6 +1112,17 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             }
             LRESULT(HTCLIENT as isize)
+        }
+        WM_GETMINMAXINFO => {
+            // 最小尺寸 = 默认尺寸（逻辑像素 → 物理像素）
+            if lp.0 != 0 {
+                let dpi = if ptr.is_null() { 96 } else { (*ptr).dpi };
+                let (min_w, min_h) = min_size(dpi);
+                let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
+            }
+            LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if ptr.is_null() {
@@ -990,9 +1195,20 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            // 拖动结束即持久化位置（不等到关闭，避免异常退出丢位置）
+            // 拖动/调整结束即持久化位置与尺寸（不等到关闭，避免异常退出丢状态）
             if !ptr.is_null() {
-                save_position(hwnd, &*ptr);
+                let st = &mut *ptr;
+                save_position(hwnd, st);
+                // 把物理尺寸写回逻辑尺寸，供 visible_maxes 动态算行数
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let w = (r.right - r.left) * 96 / st.dpi.max(96) as i32;
+                    let h = (r.bottom - r.top) * 96 / st.dpi.max(96) as i32;
+                    st.custom_w = w;
+                    st.custom_h = h;
+                    save_size(hwnd, st);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -1017,14 +1233,15 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let rows = (delta.unsigned_abs() as isize / 120).max(1);
             let step = if delta > 0 { -rows } else { rows };
             let mut scrolled = false;
+            let (max_p, max_e) = visible_maxes(st, content_height(st));
             if pt.y >= p_top && pt.y < p_bottom {
-                let max_off = st.platform.len().saturating_sub(MAX_PLATFORM_ROWS) as isize;
+                let max_off = st.platform.len().saturating_sub(max_p) as isize;
                 if max_off > 0 {
                     st.scroll_p = (st.scroll_p as isize + step).clamp(0, max_off) as usize;
                     scrolled = true;
                 }
             } else if pt.y >= e_top && pt.y < e_bottom {
-                let max_off = st.external.len().saturating_sub(MAX_EXTERNAL_ROWS) as isize;
+                let max_off = st.external.len().saturating_sub(max_e) as isize;
                 if max_off > 0 {
                     st.scroll_e = (st.scroll_e as isize + step).clamp(0, max_off) as usize;
                     scrolled = true;
@@ -1086,6 +1303,17 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        m if m == WM_RESET_SIZE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.custom_w = 0;
+                st.custom_h = 0;
+                let _ = st.svc.db.set_setting(SIZE_KEY, "");
+                resize_to_content(hwnd, st);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -1110,7 +1338,7 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     None,
                     r.left,
                     r.top,
-                    scale(W_BASE, st.dpi),
+                    scale(content_width(st), st.dpi),
                     content_height(st),
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
@@ -1140,8 +1368,9 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 unsafe fn paint(hdc: HDC, st: &mut WidgetState) {
     // WS_POPUP 无非客户区：客户区即窗口尺寸
-    let w = scale(W_BASE, st.dpi);
+    let w = scale(content_width(st), st.dpi);
     let h = content_height(st);
+    let (max_p, max_e) = visible_maxes(st, h);
 
     // 双缓冲
     let mem = CreateCompatibleDC(Some(hdc));
@@ -1235,11 +1464,11 @@ unsafe fn paint(hdc: HDC, st: &mut WidgetState) {
 
     draw_section(
         mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
-        "平台账号积分", &st.platform, MAX_PLATFORM_ROWS, st.scroll_p, &mut y,
+        "平台账号积分", &st.platform, max_p, st.scroll_p, &mut y,
     );
     draw_section(
         mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
-        "AI 工具余额", &st.external, MAX_EXTERNAL_ROWS, st.scroll_e, &mut y,
+        "AI 工具余额", &st.external, max_e, st.scroll_e, &mut y,
     );
 
     // 更新时间（按钮区上方右侧，次要色）
@@ -1386,15 +1615,24 @@ unsafe fn draw_section(
                 let _ = DeleteDC(logo_dc);
             }
         }
-        let mut nr = rr;
-        nr.left += 10 + ls + scale(6, dpi);
-        nr.right = nr.left + scale(NAME_COL_W, dpi);
+        // 名字 + 积分紧凑排布：积分紧跟名字之后（消除名字与积分之间的大空白）
+        let text_x = pad + 10 + ls + scale(6, dpi);
+        let name_w = text_width(hdc, font_body, name).min(scale(NAME_COL_W, dpi));
+        let mut nr = RECT {
+            left: text_x,
+            top: *y,
+            right: text_x + name_w,
+            bottom: *y + row_h,
+        };
         text(hdc, name, &mut nr, font_body, th.text, DT_LEFT | DT_END_ELLIPSIS);
-        let mut vr = rr;
-        vr.right -= 10;
-        vr.left = vr.right - scale(VALUE_COL_W, dpi);
-        text(hdc, val, &mut vr, font_body, th.accent, DT_RIGHT);
-        *y += row_h + scale(3, dpi);
+        let mut vr = RECT {
+            left: nr.right + scale(6, dpi),
+            top: *y,
+            right: w - pad - scale(6, dpi),
+            bottom: *y + row_h,
+        };
+        text(hdc, val, &mut vr, font_body, th.accent, DT_LEFT | DT_END_ELLIPSIS);
+        *y += row_h + scale(ROW_GAP, dpi);
     }
     if rows.len() > max {
         let mut er = RECT { left: pad + 4, top: *y, right: w - pad, bottom: *y + row_h };
@@ -1435,6 +1673,19 @@ pub(crate) unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORRE
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(pen.into());
     let _ = DeleteObject(brush.into());
+}
+
+/// 量出文字像素宽度（紧凑排布用：积分紧跟名字之后）
+pub(crate) unsafe fn text_width(hdc: HDC, font: HFONT, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let old = SelectObject(hdc, font.into());
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let mut sz = windows::Win32::Foundation::SIZE::default();
+    let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(hdc, &wide, &mut sz);
+    let _ = SelectObject(hdc, old);
+    sz.cx
 }
 
 pub(crate) unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {

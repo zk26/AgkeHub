@@ -45,6 +45,8 @@ pub const SET_BADGE_REFRESH_SECS: &str = "badge.refresh_secs";
 pub const SET_WIDGET_REFRESH_SECS: &str = "widget.refresh_secs";
 /// 打开主程序自动加载桌面小插件（"1" 开）
 pub const SET_AUTO_WIDGET: &str = "app.auto_widget";
+/// 桌面小组件自定义尺寸（"宽,高" 逻辑像素；空 = 默认尺寸）
+pub const SET_WIDGET_SIZE: &str = "widget.size";
 
 /// 允许通过 settings_set 修改的非敏感配置键
 pub const SETTING_KEYS_ALLOWED: &[&str] = &[
@@ -71,6 +73,7 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_BADGE_REFRESH_SECS,
     SET_WIDGET_REFRESH_SECS,
     SET_AUTO_WIDGET,
+    SET_WIDGET_SIZE,
 ];
 
 pub fn default_setting(key: &str) -> Option<&'static str> {

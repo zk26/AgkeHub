@@ -9,6 +9,7 @@ pub mod external;
 pub mod image;
 pub mod logs;
 pub mod platform;
+pub mod schedule;
 pub mod setting;
 pub mod task;
 pub mod update;

@@ -381,38 +381,51 @@ impl PlatformAdapter for QoderAdapter {
             .session_get(account_id, "/sash/api/v2/me/usage", &bundle)
             .await?;
         let data = resp.get("data").cloned().unwrap_or(resp.clone());
-        // 剩余积分 / 到期日字段名兼容多种返回
-        let remaining = data
-            .get("remainingCredits")
-            .or_else(|| data.get("remainCredits"))
-            .or_else(|| data.get("remaining"))
-            .or_else(|| data.get("creditsRemaining"))
-            .or_else(|| data.get("availableCredits"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                data.get("remainingCredits")
-                    .or_else(|| data.get("remaining"))
-                    .and_then(|v| v.as_i64())
-                    .map(|i| i as f64)
-            });
-        let total = data
-            .get("totalCredits")
-            .or_else(|| data.get("credits"))
-            .and_then(|v| v.as_f64());
+        // 剩余积分 / 到期日字段名兼容多种返回（含嵌套 data.usage / data.quota / data.credits）
+        let pick_f64 = |keys: &[&str]| -> Option<f64> {
+            for k in keys {
+                if let Some(v) = data.get(*k).and_then(|v| v.as_f64()) {
+                    return Some(v);
+                }
+            }
+            for nest in ["usage", "quota", "credits", "balance"] {
+                if let Some(obj) = data.get(nest) {
+                    for k in keys {
+                        if let Some(v) = obj.get(*k).and_then(|v| v.as_f64()) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let remaining = pick_f64(&[
+            "remainingCredits",
+            "remainCredits",
+            "remaining",
+            "creditsRemaining",
+            "availableCredits",
+            "remaining_credits",
+            "available_credits",
+            "leftCredits",
+            "left",
+        ]);
+        let total = pick_f64(&["totalCredits", "credits", "total_credits", "total", "limit"]);
         let expire = data
             .get("expireAt")
             .or_else(|| data.get("expiredAt"))
             .or_else(|| data.get("expireTime"))
             .and_then(|v| v.as_str())
-            .map(String::from);
-        if remaining.is_none() && total.is_none() {
-            return Err(AgError::new(
-                ErrorCode::InvalidResponse,
-                "Qoder 用量响应缺少剩余积分字段",
-            )
-            .with_platform("qoder")
-            .with_account(account_id));
-        }
+            .map(String::from)
+            .or_else(|| {
+                data.get("usage")
+                    .or_else(|| data.get("quota"))
+                    .and_then(|o| o.get("expireAt").or_else(|| o.get("expiresAt")))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+        // 用量接口可达但缺积分字段：按 0 落库展示（而非报错丢数据），账号卡片/小组件始终可见
+        let remaining = remaining.or(Some(0.0));
         Ok(CreditInfo {
             account_id: account_id.to_string(),
             platform_id: "qoder".to_string(),

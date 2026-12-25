@@ -70,6 +70,11 @@ impl Db {
             conn.execute_batch(SCHEMA_V4)?;
             conn.pragma_update(None, "user_version", 4)?;
         }
+        if version < 5 {
+            // 定时任务：任务中心支持定时签到 / 定时积分刷新等
+            conn.execute_batch(SCHEMA_V5)?;
+            conn.pragma_update(None, "user_version", 5)?;
+        }
         Ok(())
     }
 
@@ -616,6 +621,68 @@ impl Db {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    // ============ 定时任务 ============
+
+    pub fn upsert_scheduled_task(&self, t: &ScheduledTask) -> AgResult<()> {
+        self.conn().execute(
+            "INSERT INTO scheduled_tasks
+             (id,name,task_type,schedule_kind,schedule_time,interval_minutes,account_ids,platform_ids,
+              enabled,last_run_at,next_run_at,last_result,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, task_type=excluded.task_type, schedule_kind=excluded.schedule_kind,
+               schedule_time=excluded.schedule_time, interval_minutes=excluded.interval_minutes,
+               account_ids=excluded.account_ids, platform_ids=excluded.platform_ids,
+               enabled=excluded.enabled, last_run_at=excluded.last_run_at, next_run_at=excluded.next_run_at,
+               last_result=excluded.last_result, updated_at=excluded.updated_at",
+            params![
+                t.id,
+                t.name,
+                t.task_type,
+                t.schedule_kind,
+                t.schedule_time,
+                t.interval_minutes,
+                t.account_ids,
+                t.platform_ids,
+                t.enabled as i64,
+                t.last_run_at,
+                t.next_run_at,
+                t.last_result,
+                t.created_at,
+                t.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_scheduled_tasks(&self) -> AgResult<Vec<ScheduledTask>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,name,task_type,schedule_kind,schedule_time,interval_minutes,account_ids,platform_ids,
+                    enabled,last_run_at,next_run_at,last_result,created_at,updated_at
+             FROM scheduled_tasks ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], row_to_scheduled_task)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn scheduled_task_by_id(&self, id: &str) -> AgResult<Option<ScheduledTask>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,name,task_type,schedule_kind,schedule_time,interval_minutes,account_ids,platform_ids,
+                    enabled,last_run_at,next_run_at,last_result,created_at,updated_at
+             FROM scheduled_tasks WHERE id=?1",
+        )?;
+        let row = stmt.query_row(params![id], row_to_scheduled_task).optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> AgResult<()> {
+        self.conn()
+            .execute("DELETE FROM scheduled_tasks WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
     // ============ 应用日志 ============
 
     pub fn insert_log(
@@ -882,6 +949,26 @@ fn row_to_task(r: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
         created_at: r.get("created_at")?,
         started_at: r.get("started_at")?,
         finished_at: r.get("finished_at")?,
+    })
+}
+
+fn row_to_scheduled_task(r: &rusqlite::Row) -> rusqlite::Result<ScheduledTask> {
+    let enabled: i64 = r.get("enabled")?;
+    Ok(ScheduledTask {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        task_type: r.get("task_type")?,
+        schedule_kind: r.get("schedule_kind")?,
+        schedule_time: r.get("schedule_time")?,
+        interval_minutes: r.get("interval_minutes")?,
+        account_ids: r.get("account_ids")?,
+        platform_ids: r.get("platform_ids")?,
+        enabled: enabled != 0,
+        last_run_at: r.get("last_run_at")?,
+        next_run_at: r.get("next_run_at")?,
+        last_result: r.get("last_result")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
     })
 }
 
@@ -1237,6 +1324,26 @@ const SCHEMA_V4: &str = r#"
 ALTER TABLE accounts ADD COLUMN widget_visible INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// V5：定时任务（任务中心：定时签到 / 定时积分刷新 / 定时校验）
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    task_type TEXT NOT NULL,
+    schedule_kind TEXT NOT NULL DEFAULT 'daily',
+    schedule_time TEXT,
+    interval_minutes INTEGER,
+    account_ids TEXT,
+    platform_ids TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    next_run_at TEXT,
+    last_result TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 const SCHEMA_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS external_entries (
     id TEXT PRIMARY KEY,
@@ -1302,6 +1409,7 @@ mod tests {
             updated_at: now_rfc3339(),
             last_verified_at: None,
             sort_order: 0,
+            widget_visible: true,
         };
         db.insert_account(&account).unwrap();
         let loaded = db.account_by_id(&id).unwrap().unwrap();

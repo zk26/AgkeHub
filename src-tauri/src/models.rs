@@ -268,6 +268,32 @@ pub struct TaskRecord {
     pub finished_at: Option<String>,
 }
 
+/// 定时任务（任务中心：定时签到 / 定时积分刷新 / 定时校验）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    /// checkin / credit_refresh / validate_accounts
+    pub task_type: String,
+    /// daily（每天 HH:MM）/ interval（每隔 N 分钟）
+    pub schedule_kind: String,
+    /// daily 用："HH:MM"
+    pub schedule_time: Option<String>,
+    /// interval 用：分钟
+    pub interval_minutes: Option<i64>,
+    /// 限定账号 id JSON 数组；空 = 全部
+    pub account_ids: Option<String>,
+    /// 限定平台 id JSON 数组；空 = 全部
+    pub platform_ids: Option<String>,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub last_result: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// 任务日志
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

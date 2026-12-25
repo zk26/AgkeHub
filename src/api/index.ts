@@ -28,6 +28,7 @@ import type {
   SettingsOverview,
   TaskLogEntry,
   TaskRecord,
+  ScheduledTask,
 } from "./types";
 
 export type { ApiResponse };
@@ -317,6 +318,31 @@ export const taskGetProgress = (taskId: string) =>
 export const taskGetLogs = (taskId: string) =>
   call<TaskLogEntry[]>("task_get_logs", { task_id: taskId });
 
+// ============ 定时任务 ============
+export const scheduledTaskList = () =>
+  call<{ items: ScheduledTask[] }>("scheduled_task_list");
+
+export const scheduledTaskSave = (input: {
+  id?: string | null;
+  name: string;
+  task_type: string;
+  schedule_kind: string;
+  schedule_time?: string | null;
+  interval_minutes?: number | null;
+  account_ids?: string[] | null;
+  platform_ids?: string[] | null;
+  enabled?: boolean | null;
+}) => call<ScheduledTask>("scheduled_task_save", input);
+
+export const scheduledTaskDelete = (id: string) =>
+  call<string>("scheduled_task_delete", { id });
+
+export const scheduledTaskToggle = (id: string, enabled: boolean) =>
+  call<ScheduledTask>("scheduled_task_toggle", { id, enabled });
+
+export const scheduledTaskRunNow = (id: string) =>
+  call<string>("scheduled_task_run_now", { id });
+
 // ============ 日志 ============
 export interface LogPage {
   items: LogEntry[];
@@ -473,6 +499,7 @@ export const externalPlatformBalances = () =>
   >("external_platform_balances");
 
 // ============ 桌面小组件（原生 Win32 窗口，切换走 widget_toggle） ============
+export const widgetResetSize = () => call<string>("widget_reset_size");
 
 // ============ 数据目录 ============
 export const dataDirPath = () => call<string>("data_dir_path");

@@ -120,6 +120,7 @@ pub fn run() {
 
             // 自动签到后台循环：启动补签 + 每 30 分钟检查一轮（可在设置中关闭）
             commands::checkin::spawn_auto_checkin_loop(services.clone(), registry.clone());
+            commands::schedule::spawn_scheduler_loop(services.clone(), registry.clone());
 
             // 系统托盘
             let svc_for_tray = services.clone();
@@ -216,6 +217,7 @@ pub fn run() {
             commands::widget::widget_toggle,
             commands::widget::widget_status,
             commands::widget::widget_open_main,
+            commands::widget::widget_reset_size,
             // 授权
             commands::auth::account_authorize,
             commands::auth::account_authorization_callback,
@@ -241,6 +243,11 @@ pub fn run() {
             commands::task::task_list,
             commands::task::task_cancel,
             commands::task::task_retry,
+            commands::schedule::scheduled_task_list,
+            commands::schedule::scheduled_task_save,
+            commands::schedule::scheduled_task_delete,
+            commands::schedule::scheduled_task_toggle,
+            commands::schedule::scheduled_task_run_now,
             commands::task::task_get_progress,
             commands::task::task_get_logs,
             // 日志

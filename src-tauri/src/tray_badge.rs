@@ -1226,23 +1226,88 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     }
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(pen_bg.into());
-    // 圆环中心：百分比 + 账号名（额度与单位在右侧卡片展示，中心保持简洁）
-    let pct_str = if active.is_some() { format!("{}%", pct) } else { "—".to_string() };
-    let mut vr = RECT {
-        left: ring_cx - ring_r,
-        top: ring_cy - scale(32, dpi),
-        right: ring_cx + ring_r,
-        bottom: ring_cy + scale(8, dpi),
+    // 圆环中心：主题插画 + 账号 logo（百分比挪到右上角小徽章，不再留白）
+    let inner_r = ring_r - scale(12, dpi);
+    // 1) 主题插画（按当前主题映射，AlphaBlend 圆环内）
+    {
+        let theme_id = st
+            .svc
+            .db
+            .get_setting("widget.theme")
+            .unwrap_or_else(|| "deep".to_string());
+        let key = crate::widget_native::theme_sticker_key(&theme_id);
+        if let Some(bmp) = crate::widget_native::theme_stickers().get(key) {
+            let size = inner_r * 2;
+            let sx = ring_cx - inner_r;
+            let sy = ring_cy - inner_r;
+            let logo_dc = CreateCompatibleDC(Some(hdc));
+            let old_logo = SelectObject(logo_dc, bmp.hbmp.into());
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 235,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = AlphaBlend(
+                hdc, sx, sy, size, size,
+                logo_dc, 0, 0, bmp.w, bmp.h, blend,
+            );
+            SelectObject(logo_dc, old_logo);
+            let _ = DeleteDC(logo_dc);
+        }
+    }
+    // 2) 账号平台 logo（叠在插画下方偏右，圆形小徽章）
+    if let Some(pid) = active.map(|r| r.platform_id.as_str()) {
+        if let Some(key) = crate::widget_native::logo_key(pid) {
+            if let Some(bmp) = crate::widget_native::platform_logos().get(key) {
+                let ls = scale(28, dpi);
+                let lx = ring_cx + inner_r - ls;
+                let ly = ring_cy + inner_r - ls;
+                // 白色圆底托住 logo
+                let brush = CreateSolidBrush(COLORREF(0xFFFFFF));
+                let old_brush = SelectObject(hdc, brush.into());
+                let _ = Ellipse(hdc, lx - scale(3, dpi), ly - scale(3, dpi), lx + ls + scale(3, dpi), ly + ls + scale(3, dpi));
+                SelectObject(hdc, old_brush);
+                let _ = DeleteObject(brush.into());
+                let logo_dc = CreateCompatibleDC(Some(hdc));
+                let old_logo = SelectObject(logo_dc, bmp.hbmp.into());
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = AlphaBlend(
+                    hdc, lx, ly, ls, ls,
+                    logo_dc, 0, 0, bmp.w, bmp.h, blend,
+                );
+                SelectObject(logo_dc, old_logo);
+                let _ = DeleteDC(logo_dc);
+            }
+        }
+    }
+    // 3) 百分比小徽章（圆环顶部，保证额度比例仍可读）
+    let pct_str = if active.is_some() { format!("{}%", pct) } else { "—".into() };
+    let badge_w = scale(52, dpi);
+    let badge_h = scale(22, dpi);
+    let br = RECT {
+        left: ring_cx - badge_w / 2,
+        top: ring_cy - ring_r - scale(2, dpi),
+        right: ring_cx + badge_w / 2,
+        bottom: ring_cy - ring_r - scale(2, dpi) + badge_h,
     };
-    text(hdc, &pct_str, &mut vr, st.font_big, th.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    round_fill(hdc, &br, scale(8, dpi), th.panel, th.accent);
+    let mut vr = br;
+    text(hdc, &pct_str, &mut vr, st.font_small, th.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    // 4) 账号名（圆环下方）
     let name_str = active
         .map(|r| r.name.clone())
         .unwrap_or_else(|| "暂无账号".to_string());
     let mut ar = RECT {
         left: ring_cx - ring_r - scale(6, dpi),
-        top: ring_cy + scale(12, dpi),
+        top: ring_cy + ring_r + scale(6, dpi),
         right: ring_cx + ring_r + scale(6, dpi),
-        bottom: ring_cy + scale(38, dpi),
+        bottom: ring_cy + ring_r + scale(32, dpi),
     };
     text(hdc, &name_str, &mut ar, st.font_small, th.accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 

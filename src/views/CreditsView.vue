@@ -9,7 +9,7 @@ import {
   creditStatistics,
 } from "../api";
 import type { Account, CreditInfo, CreditSnapshot, CreditStatistics } from "../api/types";
-import { fmtNum, fmtTime } from "../utils/status";
+import { fmtAvail, fmtNum, fmtTime } from "../utils/status";
 import { pushToast, showError } from "../stores/ui";
 import EmptyState from "../components/EmptyState.vue";
 import PlatformLogo from "../components/PlatformLogo.vue";
@@ -159,7 +159,7 @@ async function toggleWidgetVisible(acc: Account, visible: boolean) {
       </div>
       <div style="display: flex; align-items: baseline; gap: 8px">
         <span style="font-size: 24px; font-weight: 700" class="grad-text">
-          {{ fmtNum(creditOf(a)?.available_credits) }}
+          {{ fmtAvail(creditOf(a)?.available_credits) }}
         </span>
         <span class="muted">/ 总量 {{ fmtNum(creditOf(a)?.total_credits) }} {{ creditOf(a)?.unit ?? "" }}</span>
       </div>

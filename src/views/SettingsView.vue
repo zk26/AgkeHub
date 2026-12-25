@@ -10,6 +10,7 @@ import {
   platformCredentialSet,
   settingsGetAll,
   settingsSet,
+  widgetResetSize,
 } from "../api";
 import type { SettingsOverview } from "../api/types";
 import { appConfirm, pushToast, showError } from "../stores/ui";
@@ -191,6 +192,15 @@ async function saveWidgetOpacity(v: number) {
     return;
   }
   await saveSetting("widget.opacity", String(Math.round(v)));
+}
+
+async function resetWidgetSize() {
+  try {
+    await widgetResetSize();
+    pushToast("success", "小组件已还原默认大小");
+  } catch (err) {
+    showError(err, "还原大小失败");
+  }
 }
 
 async function saveBubbleOpacity(v: number) {
@@ -401,6 +411,13 @@ async function openDataDir() {
               saveWidgetOpacity(Number(($event.target as HTMLInputElement).value))
             "
           />
+        </div>
+        <div class="field">
+          <label>小组件大小（拖拽边框可调，最小为默认）</label>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <span class="muted" style="font-size: 12px">拖大后显示更多账号行</span>
+            <button class="btn btn-sm" @click="resetWidgetSize">还原默认大小</button>
+          </div>
         </div>
       </div>
     </div>

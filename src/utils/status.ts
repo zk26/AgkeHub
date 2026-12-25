@@ -59,3 +59,8 @@ export function fmtNum(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined) return "-";
   return Number(v).toFixed(digits).replace(/\.?0+$/, "");
 }
+
+/** 可用额度展示：无数据也显示 0（不显示 “–”） */
+export function fmtAvail(v: number | null | undefined): string {
+  return fmtNum(v ?? 0);
+}

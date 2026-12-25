@@ -40,6 +40,17 @@ pub fn tray_badge_status() -> AgResult<crate::models::ApiResponse<bool>> {
     Ok(crate::models::ApiResponse::ok(crate::tray_badge::badge_enabled()))
 }
 
+/// 还原小组件默认大小（清除自定义尺寸并立即生效）
+#[tauri::command]
+pub fn widget_reset_size(state: tauri::State<'_, crate::state::AppState>) -> AgResult<String> {
+    let _ = state
+        .services
+        .db
+        .set_setting(crate::services::SET_WIDGET_SIZE, "");
+    crate::widget_native::reset_size_impl();
+    Ok("已还原默认大小".to_string())
+}
+
 /// 显示并聚焦主窗口（托盘共用）
 pub fn show_main(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
