@@ -42,6 +42,8 @@ const mask = ref(150);
 const boxRef = ref<HTMLDivElement | null>(null);
 const imgEl = ref<HTMLImageElement | null>(null);
 const natural = ref({ w: 0, h: 0 });
+/// 预览框实测尺寸（img 绝对定位换算用）
+const boxSize = ref({ w: 0, h: 0 });
 const busy = ref(false);
 
 /// 遮罩颜色 = 面板底色（小插件随主题 --bg-1；气泡固定深色玻璃 #20141C）
@@ -54,6 +56,8 @@ const maskColor = (() => {
 function onImgLoad() {
   const el = imgEl.value;
   if (el) natural.value = { w: el.naturalWidth, h: el.naturalHeight };
+  const box = boxRef.value;
+  if (box) boxSize.value = { w: box.clientWidth, h: box.clientHeight };
 }
 
 /// 覆盖填充缩放（object-fit: cover 的比例）
@@ -116,10 +120,22 @@ function resetView() {
   panY.value = 0;
 }
 
-// —— 预览样式 ——
-const imgStyle = computed(() => ({
-  transform: `translate(${panX.value}px, ${panY.value}px) scale(${zoom.value})`,
-}));
+// —— 预览样式：整图按 cover 比例绝对定位，拖拽是整图滑动，永不露黑边 ——
+//（旧实现对 box 大小的 img 做 transform，平移会把容器底色拖出来 = 黑边）
+const imgStyle = computed(() => {
+  const { w, h } = natural.value;
+  const box = boxSize.value;
+  if (!w || !h || !box.w || !box.h) return { visibility: "hidden" };
+  const s0 = Math.max(box.w / w, box.h / h);
+  const dw = w * s0 * zoom.value;
+  const dh = h * s0 * zoom.value;
+  return {
+    width: `${dw}px`,
+    height: `${dh}px`,
+    left: `calc(50% - ${dw / 2}px + ${panX.value}px)`,
+    top: `calc(50% - ${dh / 2}px + ${panY.value}px)`,
+  };
+});
 
 function rgba(hexOrEmpty: string, a: number): string {
   let hex = (hexOrEmpty || "#2A1F33").replace("#", "");
@@ -362,12 +378,10 @@ async function save() {
 }
 .preview-img {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  transform-origin: center;
+  /* 尺寸与位置由脚本显式给出（cover 比例 + 平移），拖动时整图滑动不露黑边 */
+  max-width: none;
   pointer-events: none;
+  user-select: none;
 }
 .preview-mask {
   position: absolute;

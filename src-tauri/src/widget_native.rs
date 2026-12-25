@@ -39,7 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    GWL_EXSTYLE, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND,
     LWA_ALPHA, MINMAXINFO, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
@@ -255,6 +256,27 @@ struct WidgetState {
     /// 用户自定义尺寸（逻辑像素）；0 = 跟随默认/内容
     custom_w: i32,
     custom_h: i32,
+    /// 交互式拖拽调大小中：摘掉分层样式快速重绘（分层窗口逐帧整面重合成极慢）
+    sizing: bool,
+    /// 双缓冲缓存（拖拽时高频重绘，避免每帧分配/释放位图）
+    paint_buf: Option<PaintBuf>,
+}
+
+/// 双缓冲缓存：DC + 位图，仅尺寸变化时重建
+struct PaintBuf {
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    w: i32,
+    h: i32,
+}
+
+impl Drop for PaintBuf {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 /// 解码后的 logo 位图
@@ -969,6 +991,8 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         btn_close: Default::default(),
         custom_w,
         custom_h,
+        sizing: false,
+        paint_buf: None,
     });
 
     // 初始位置：上次保存的位置；否则主屏工作区右上角
@@ -1224,6 +1248,13 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dpi = st.dpi.max(96) as i32;
                 st.custom_w = ((r.right - r.left) * 96 / dpi).max(1);
                 st.custom_h = ((r.bottom - r.top) * 96 / dpi).max(1);
+                // 拖拽中摘掉 WS_EX_LAYERED：分层窗口逐帧整面重合成，调大小会卡成幻灯片；
+                // 普通窗口走标准重绘路径跟手得多，松手后恢复分层与透明度
+                if !st.sizing {
+                    st.sizing = true;
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                }
             }
             LRESULT(1)
         }
@@ -1240,6 +1271,13 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     st.custom_w = w;
                     st.custom_h = h;
                     save_size(hwnd, st);
+                }
+                // 恢复分层窗口与整体透明度
+                if st.sizing {
+                    st.sizing = false;
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1410,10 +1448,19 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
     let h = (wrc.bottom - wrc.top).max(1);
     let (max_p, max_e) = visible_maxes(st, h);
 
-    // 双缓冲
-    let mem = CreateCompatibleDC(Some(hdc));
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem, bmp.into());
+    // 双缓冲（缓存位图：拖拽调大小时高频重绘，避免每帧分配/释放）
+    let need_buf = match &st.paint_buf {
+        Some(b) => b.w != w || b.h != h,
+        None => true,
+    };
+    if need_buf {
+        let dc = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        st.paint_buf = Some(PaintBuf { dc, bmp, w, h });
+    }
+    let buf = st.paint_buf.as_ref().unwrap();
+    let mem = buf.dc;
+    let old_bmp = SelectObject(mem, buf.bmp.into());
 
     let title_h = scale(TITLE_H, st.dpi);
     let foot_h = scale(FOOT_H, st.dpi);
@@ -1575,8 +1622,6 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
 
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(mem);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -63,6 +63,63 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(1000u64.saturating_mul(1u64 << (attempt - 1).min(4)))
 }
 
+/// 把响应体提炼成一句可读文本（日志用，替代裸 JSON 轰炸）：
+/// JSON 取常见 message 字段 + 错误码；非 JSON 压成单行截断
+fn summarize_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "(空响应体)".to_string();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let msg = v
+            .get("Message")
+            .or_else(|| v.get("message"))
+            .or_else(|| v.get("msg"))
+            .or_else(|| v.get("error_description"))
+            .and_then(|m| m.as_str())
+            .map(String::from)
+            .or_else(|| {
+                v.pointer("/Error/Message")
+                    .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.pointer("/ResponseMetadata/Error/Message"))
+                    .and_then(|m| m.as_str())
+                    .map(String::from)
+            });
+        if let Some(m) = msg {
+            let code = v
+                .pointer("/ResponseMetadata/Error/Code")
+                .or_else(|| v.pointer("/Error/Code"))
+                .or_else(|| v.get("code"))
+                .or_else(|| v.get("Code"))
+                .and_then(|c| {
+                    c.as_str()
+                        .map(String::from)
+                        .or_else(|| c.as_i64().map(|i| i.to_string()))
+                });
+            let m = m.split_whitespace().collect::<Vec<_>>().join(" ");
+            return match code {
+                Some(c) => format!("{m}（Code {c}）"),
+                None => clip(&m, 200),
+            };
+        }
+        let compact = serde_json::to_string(&v).unwrap_or_else(|_| trimmed.to_string());
+        return clip(&compact, 200);
+    }
+    clip(
+        &trimmed.split_whitespace().collect::<Vec<_>>().join(" "),
+        200,
+    )
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
 /// 将非成功状态映射为统一错误
 pub async fn ensure_ok(
     svc: &Services,
@@ -74,19 +131,17 @@ pub async fn ensure_ok(
         return Ok(resp);
     }
     let body = resp.text().await.unwrap_or_default();
-    let snippet: String = body.chars().take(300).collect();
-    let mut err = match status {
-        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
-        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
-        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
-        _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
-    };
+    let summary = summarize_body(&body);
+    let mut err = status_error(status, Some(platform_id.to_string()));
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) && !summary.starts_with("(空响应体") {
+        err.message = format!("{}：{}", err.message, summary);
+    }
     err = err.with_platform(platform_id);
     crate::services::logger::log_event(
         svc,
         "warn",
         "http",
-        &format!("{platform_id} 响应异常 {status}: {snippet}"),
+        &format!("{platform_id} 响应异常 {status}：{summary}"),
         Some(platform_id),
         None,
     );
@@ -196,10 +251,15 @@ pub async fn post_form<T: DeserializeOwned>(
 }
 
 fn status_error(status: StatusCode, platform: Option<String>) -> AgError {
-    let mut err = match status {
-        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
-        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
-        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
+    let mut err = match status.as_u16() {
+        401 => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
+        403 => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
+        429 => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
+        // 444 = 网关/WAF 主动断连（nginx close）：非客户端请求特征或频率触发风控
+        444 => AgError::new(
+            ErrorCode::RateLimited,
+            "平台返回 444：请求被平台风控拦截（客户端特征不符或请求过频）。请稍后重试；持续出现请重新导入凭据",
+        ),
         _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
     };
     if let Some(p) = platform {
@@ -210,12 +270,7 @@ fn status_error(status: StatusCode, platform: Option<String>) -> AgError {
 
 /// 公开版：非成功状态 → 统一错误，可附带响应 body 里的提示（如平台 msg）
 pub fn status_error_for(status: StatusCode, platform: &str, extra: &str) -> AgError {
-    let mut err = match status {
-        StatusCode::UNAUTHORIZED => AgError::new(ErrorCode::AuthExpired, "平台返回 401，授权凭证无效或已过期"),
-        StatusCode::FORBIDDEN => AgError::new(ErrorCode::PermissionDenied, "平台返回 403，无权限访问该接口"),
-        StatusCode::TOO_MANY_REQUESTS => AgError::new(ErrorCode::RateLimited, "平台返回 429，触发限流"),
-        _ => AgError::new(ErrorCode::PlatformError, format!("平台返回异常状态 {status}")),
-    };
+    let mut err = status_error(status, None);
     if !extra.is_empty() {
         err = match err {
             mut e => {

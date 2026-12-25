@@ -19,6 +19,10 @@ use std::sync::Arc;
 pub const API_BASE: &str = "https://api.trae.cn";
 /// TRAE 桌面端 Token 交换使用的 ClientID
 const EXCHANGE_CLIENT_ID: &str = "ono9krqynydwx5";
+/// 桌面端版本号（x-app-version / UA 与真实客户端保持一致）。
+/// 开源社区实测：非客户端 UA（Bun/reqwest）会被网关风控拒成 9074/444，
+/// 设备头（x-os-version/x-app-version/x-device-type）缺失同样被拒。
+const IDE_VERSION: &str = "1.107.1";
 
 /// 解析 JWT payload（不验签，仅提取身份声明；非 JWT 时返回 None）
 fn jwt_claims(token: &str) -> Option<serde_json::Value> {
@@ -79,17 +83,27 @@ impl TraeAdapter {
         Self { services }
     }
 
-    /// 组装会话请求头
+    /// 组装会话请求头（对齐桌面端 _applyUgDeviceHeaders + 客户端 UA）。
+    /// 只发小写 x-device-id（大小写同发会被判异常客户端）；
+    /// x-device-brand 默认不发（桌面端为 device_model，伪造品牌是机器人特征）
     fn session_headers(bundle: &TokenBundle) -> Vec<(String, String)> {
-        let mut h = vec![(
-            "Authorization".to_string(),
-            format!("Cloud-IDE-JWT {}", bundle.access_token),
-        )];
+        let mut h = vec![
+            (
+                "Authorization".to_string(),
+                format!("Cloud-IDE-JWT {}", bundle.access_token),
+            ),
+            ("User-Agent".to_string(), format!("Trae/{IDE_VERSION}")),
+            ("X-User-Region".to_string(), "CN".to_string()),
+            ("x-app-version".to_string(), IDE_VERSION.to_string()),
+            ("x-os-version".to_string(), "10.0.19045".to_string()),
+            ("x-device-type".to_string(), "Windows".to_string()),
+        ];
         if let Some(device) = bundle.extra_str("device_id") {
             h.push(("x-device-id".to_string(), device));
         }
-        h.push(("x-device-brand".to_string(), "Agkehub".to_string()));
-        h.push(("x-device-type".to_string(), "desktop".to_string()));
+        if let Some(brand) = bundle.extra_str("device_brand") {
+            h.push(("x-device-brand".to_string(), brand));
+        }
         if let Some(uid) = bundle
             .open_id
             .clone()
@@ -240,6 +254,8 @@ impl TraeAdapter {
             .services
             .http
             .post(&url)
+            .header("User-Agent", format!("Trae/{IDE_VERSION}"))
+            .header("Accept", "application/json")
             .json(&body)
             .send()
             .await
@@ -361,7 +377,19 @@ impl TraeAdapter {
                             Some("trae"),
                             Some(account_id),
                         );
-                        return Err(first_err);
+                        // 续期失败多为 RefreshToken 已失效（已在其他设备登录/登出导致轮换失效）
+                        let _ = self.set_account_auth_status(account_id, AuthStatus::Expired);
+                        return Err(AgError::new(
+                            ErrorCode::AuthExpired,
+                            format!(
+                                "TRAE 登录态已失效，自动续期失败（{}）。\
+                                 RefreshToken 通常已在其他设备登录或登出时被轮换失效；\
+                                 请在 TRAE 桌面端重新登录该账号后，重新导入凭据",
+                                re.message
+                            ),
+                        )
+                        .with_platform("trae")
+                        .with_account(account_id));
                     }
                 };
                 self.save_token(account_id, &new_bundle)?;
