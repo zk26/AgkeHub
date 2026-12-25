@@ -216,6 +216,30 @@ pub struct Registry {
     adapters: RwLock<HashMap<String, Arc<dyn PlatformAdapter>>>,
 }
 
+/// 需授权调用失败（令牌过期/缺失）时，自动用 refresh_token 续期并重试一次。
+/// 让签到与积分查询不依赖“最近在本机登录过”——只要 refresh_token 仍有效即可自动恢复，
+/// 无需手动重新登录（签到直签的关键路径）。
+pub async fn call_with_refresh<T, F, Fut>(
+    adapter: &dyn PlatformAdapter,
+    account_id: &str,
+    op: F,
+) -> AgResult<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = AgResult<T>>,
+{
+    match op().await {
+        Err(e)
+            if e.code == crate::error::ErrorCode::AuthExpired
+                || e.code == crate::error::ErrorCode::AuthRequired =>
+        {
+            adapter.refresh_auth(account_id).await?;
+            op().await
+        }
+        other => other,
+    }
+}
+
 impl Registry {
     /// 注册适配器（不允许重复注册）
     pub fn register(&self, adapter: Arc<dyn PlatformAdapter>) -> AgResult<()> {

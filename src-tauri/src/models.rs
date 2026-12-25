@@ -60,6 +60,13 @@ pub struct Account {
     /// 手动排序号（拖拽排序持久化；新账号 = MAX+1）
     #[serde(default)]
     pub sort_order: i64,
+    /// 是否在桌面小组件中展示（积分中心卡片上的复选框控制）
+    #[serde(default = "default_true")]
+    pub widget_visible: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 账号列表过滤条件

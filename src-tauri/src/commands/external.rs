@@ -124,7 +124,7 @@ pub async fn external_entry_add(
     if let Some(pid) = &input.provider_id {
         let p = external_provider::provider_by_id(pid)
             .ok_or_else(|| AgError::validation(format!("未知的内置平台：{pid}")))?;
-        // 无公开余额查询接口的平台（智谱/豆包/MiMo）按项目铁律不猜测 API，创建为手动记账
+        // 无公开余额查询接口的平台按项目铁律不猜测 API，创建为手动记账
         if !p.api_query {
             kind = "manual".to_string();
             provider_id = Some(p.id.to_string());
@@ -346,11 +346,17 @@ pub fn external_key_set(
     api_key: String,
 ) -> AgResult<ApiResponse<String>> {
     let svc = &state.services;
-    let entry = svc
+    let mut entry = svc
         .db
         .external_entry_by_id(&entry_id)?
         .ok_or_else(|| AgError::not_found("条目不存在"))?;
-    if entry.kind != "api" {
+    let provider_supports_api = entry
+        .provider_id
+        .as_deref()
+        .and_then(external_provider::provider_by_id)
+        .map(|p| p.api_query)
+        .unwrap_or(false);
+    if entry.kind != "api" && !provider_supports_api {
         return Err(AgError::validation("该条目不是 API 查询类型"));
     }
     let key = api_key.trim().to_string();
@@ -358,6 +364,13 @@ pub fn external_key_set(
         return Err(AgError::validation("API Key 不能为空"));
     }
     svc.creds.save(&keyring_key(&entry_id), &key)?;
+    // 手动记账条目设置密钥后升级为自动查询（平台现已支持官方余额接口时）
+    if entry.kind != "api" && provider_supports_api {
+        entry.kind = "api".to_string();
+        entry.updated_at = now_rfc3339();
+        svc.db.update_external_entry(&entry)?;
+        return Ok(ApiResponse::ok("API Key 已保存，条目已转为自动查询".to_string()));
+    }
     Ok(ApiResponse::ok("API Key 已保存".to_string()))
 }
 

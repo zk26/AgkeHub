@@ -157,9 +157,7 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
-            // 启动即生成托盘悬浮提示（各账号余额概览，可开关）
-            commands::widget::update_tray_summary(&services);
-            // 任务栏余额徽章：按设置自动恢复（tray_badge.enabled = "1"）
+            // 余额气泡：按设置自动恢复（tray_badge.enabled = "1"）
             if services.db.get_setting("tray_badge.enabled").as_deref() == Some("1") {
                 let _ = crate::tray_badge::toggle_badge_impl(app.handle());
             }
@@ -262,6 +260,7 @@ pub fn run() {
             commands::update::update_check,
             commands::update::update_download_and_install,
             commands::account::account_reorder,
+            commands::account::account_set_widget_visible,
             commands::widget::tray_badge_toggle,
             commands::widget::tray_badge_status,
             commands::setting::autostart_get,

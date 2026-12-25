@@ -24,12 +24,15 @@ pub const SET_WIDGET_OPACITY: &str = "widget.opacity";
 pub const SET_WIDGET_TEXT_COLOR: &str = "widget.text_color";
 pub const SET_WIDGET_BG_IMAGE: &str = "widget.bg_image";
 pub const SET_WIDGET_TOPMOST: &str = "widget.topmost";
-pub const SET_TRAY_SUMMARY: &str = "app.tray_summary";
-/// 任务栏余额徽章开关（"1" 开 / "0" 关）
+/// 余额气泡外观与位置
+pub const SET_BUBBLE_BG_IMAGE: &str = "bubble.bg_image";
+pub const SET_BUBBLE_OPACITY: &str = "bubble.opacity";
+pub const SET_BUBBLE_POSITION: &str = "bubble.position";
+/// 余额气泡开关（"1" 开 / "0" 关）
 pub const SET_TRAY_BADGE: &str = "tray_badge.enabled";
 /// 主页自动刷新间隔（秒，0 = 关闭）
 pub const SET_HOME_REFRESH_SECS: &str = "app.home_refresh_secs";
-/// 任务栏徽章积分刷新间隔（秒，60-3600，默认 300）
+/// 余额气泡积分刷新间隔（秒，60-3600，默认 300）
 pub const SET_BADGE_REFRESH_SECS: &str = "badge.refresh_secs";
 /// 桌面小组件积分自动刷新间隔（秒，0 = 关闭，默认 300）
 pub const SET_WIDGET_REFRESH_SECS: &str = "widget.refresh_secs";
@@ -49,7 +52,9 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_WIDGET_TEXT_COLOR,
     SET_WIDGET_BG_IMAGE,
     SET_WIDGET_TOPMOST,
-    SET_TRAY_SUMMARY,
+    SET_BUBBLE_BG_IMAGE,
+    SET_BUBBLE_OPACITY,
+    SET_BUBBLE_POSITION,
     SET_TRAY_BADGE,
     SET_HOME_REFRESH_SECS,
     SET_BADGE_REFRESH_SECS,

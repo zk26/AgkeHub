@@ -21,6 +21,8 @@ pub struct PlatformConfigStatus {
 pub struct SettingsOverview {
     pub settings: Vec<(String, String)>,
     pub platform_configs: Vec<PlatformConfigStatus>,
+    pub widget_has_bg: bool,
+    pub bubble_has_bg: bool,
 }
 
 /// 读取全部设置与平台配置状态。
@@ -33,7 +35,23 @@ pub async fn settings_get_all(
     let services = state.services.clone();
     let registry = state.registry.clone();
     tauri::async_runtime::spawn_blocking(move || -> AgResult<ApiResponse<SettingsOverview>> {
-        let settings = services.db.all_settings()?;
+        let mut settings = services.db.all_settings()?;
+        // 背景图可能有数百KB，设置页只需要"是否已设置"，不回传大块base64拖慢IPC
+        let widget_has_bg = settings
+            .iter()
+            .find(|(k, _)| k == crate::services::SET_WIDGET_BG_IMAGE)
+            .map(|(_, v)| !v.is_empty())
+            .unwrap_or(false);
+        let bubble_has_bg = settings
+            .iter()
+            .find(|(k, _)| k == crate::services::SET_BUBBLE_BG_IMAGE)
+            .map(|(_, v)| !v.is_empty())
+            .unwrap_or(false);
+        for (k, v) in settings.iter_mut() {
+            if k == crate::services::SET_WIDGET_BG_IMAGE || k == crate::services::SET_BUBBLE_BG_IMAGE {
+                v.clear();
+            }
+        }
         let mut platform_configs = Vec::new();
         for adapter in registry.list() {
             let info = adapter.info();
@@ -51,6 +69,8 @@ pub async fn settings_get_all(
         Ok(ApiResponse::ok(SettingsOverview {
             settings,
             platform_configs,
+            widget_has_bg,
+            bubble_has_bg,
         }))
     })
     .await
@@ -106,6 +126,32 @@ pub fn settings_set(
                 return Err(AgError::validation("背景图过大，请选择较小的图片"));
             }
         }
+        crate::services::SET_BUBBLE_OPACITY => {
+            let n: u16 = value
+                .parse()
+                .map_err(|_| AgError::validation("透明度必须为数字（60-255）"))?;
+            if !(60..=255).contains(&n) {
+                return Err(AgError::validation("透明度范围为 60-255（255 不透明）"));
+            }
+        }
+        crate::services::SET_BUBBLE_BG_IMAGE => {
+            if value.len() > 2_000_000 {
+                return Err(AgError::validation("背景图过大，请选择较小的图片"));
+            }
+        }
+        crate::services::SET_BUBBLE_POSITION => {
+            if !value.is_empty() {
+                let valid = value.split_once(',').and_then(|(x, y)| {
+                    Some((
+                        x.trim().parse::<i32>().ok()?,
+                        y.trim().parse::<i32>().ok()?,
+                    ))
+                }).is_some();
+                if !valid {
+                    return Err(AgError::validation("位置格式应为 x,y"));
+                }
+            }
+        }
         _ => {}
     }
     state.services.db.set_setting(&key, &value)?;
@@ -119,11 +165,11 @@ pub fn settings_set(
     if key.starts_with("widget.") {
         crate::widget_native::notify_widget_reload();
     }
-    // 托盘悬浮提示开关立即生效
-    if key == crate::services::SET_TRAY_SUMMARY {
-        crate::commands::widget::update_tray_summary(&state.services);
+    // 余额气泡外观/位置立即生效
+    if key.starts_with("bubble.") {
+        crate::tray_badge::notify_badge_appearance();
     }
-    // 任务栏余额徽章开关立即生效（value 为 "1"/"0"）
+    // 余额气泡开关立即生效（value 为 "1"/"0"）
     if key == crate::services::SET_TRAY_BADGE {
         let want_on = value == "1";
         let is_on = crate::tray_badge::badge_enabled();

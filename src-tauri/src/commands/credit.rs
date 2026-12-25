@@ -52,7 +52,10 @@ pub(crate) async fn refresh_one(
         )
         .with_account(&account.id));
     }
-    let info = adapter.get_credit_balance(&account.id).await?;
+    let info = crate::adapters::call_with_refresh(adapter.as_ref(), &account.id, || {
+        adapter.get_credit_balance(&account.id)
+    })
+    .await?;
     services.db.upsert_credit(&info)?;
     // 仅对可信数据写入历史快照
     if info.data_status == "ok" {
@@ -291,8 +294,6 @@ pub(crate) async fn run_batch_refresh(
         None,
         None,
     );
-    // 刷新完成后更新托盘悬浮提示（各账号余额概览）
-    super::widget::update_tray_summary(svc);
     Ok(ApiResponse::ok(items))
 }
 
@@ -322,13 +323,13 @@ pub struct CreditHistoryPage {
     pub total: i64,
 }
 
-/// 积分趋势（折线图数据）：近 N 天每天的总余额 + 每账号余额
+/// 积分趋势（折线图数据）：近 N 天总剩余余额（递减）+ 每账号累计消耗（递增）
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CreditTrendSeries {
     pub account_id: String,
     pub platform_id: String,
-    /// 与 days 等长；当天无记录为 null
+    /// 每账号累计消耗（used_credits，逐日递增）；与 days 等长，当天无记录为 null
     pub values: Vec<Option<f64>>,
 }
 
@@ -336,7 +337,7 @@ pub struct CreditTrendSeries {
 #[serde(rename_all = "snake_case")]
 pub struct CreditTrend {
     pub days: Vec<String>,
-    /// 全部账号总和（当天有任一记录即有值）
+    /// 全部账号剩余可用之和（余额被消耗，逐日递减）；当天有任一记录即有值
     pub total: Vec<Option<f64>>,
     pub series: Vec<CreditTrendSeries>,
 }
@@ -356,15 +357,16 @@ pub fn credit_trend(
         day_list.push((today - chrono::Duration::days(i)).format("%Y-%m-%d").to_string());
     }
 
-    // 聚合 rows：day -> account_id -> value（SQL 已保证每天每账号一条）
+    // 聚合 rows：day -> account_id -> (available, used)（SQL 已保证每天每账号一条）
     use std::collections::HashMap;
-    let mut by_day: HashMap<&str, Vec<(&str, &str, f64)>> = HashMap::new();
+    let mut by_day: HashMap<&str, Vec<(&str, &str, Option<f64>, Option<f64>)>> = HashMap::new();
     let mut account_platform: HashMap<&str, &str> = HashMap::new();
-    for (day, aid, pid, v) in &rows {
-        if let Some(v) = v {
-            by_day.entry(day.as_str()).or_default().push((aid, pid, *v));
-            account_platform.insert(aid, pid);
-        }
+    for (day, aid, pid, avail, used) in &rows {
+        by_day
+            .entry(day.as_str())
+            .or_default()
+            .push((aid.as_str(), pid.as_str(), *avail, *used));
+        account_platform.insert(aid.as_str(), pid.as_str());
     }
 
     let mut series_map: HashMap<&str, Vec<Option<f64>>> = HashMap::new();
@@ -376,13 +378,19 @@ pub fn credit_trend(
         if let Some(entries) = entries {
             // day 即循环变量，position 理论上必命中；防御化避免任何日期错位时 panic 跨命令
             if let Some(pos) = day_list.iter().position(|d| d == day) {
-                for (aid, _, v) in entries {
-                    let s = series_map
-                        .entry(aid)
-                        .or_insert_with(|| vec![None; day_list.len()]);
-                    s[pos] = Some(*v);
-                    sum += v;
-                    has = true;
+                for (aid, _, avail, used) in entries {
+                    // 各账号线 = 当天累计消耗（used_credits，随使用递增）
+                    if let Some(u) = used {
+                        let s = series_map
+                            .entry(aid)
+                            .or_insert_with(|| vec![None; day_list.len()]);
+                        s[pos] = Some(*u);
+                    }
+                    // 总量线 = 当天各账号剩余可用之和（余额被消耗，递减）
+                    if let Some(v) = avail {
+                        sum += v;
+                        has = true;
+                    }
                 }
             }
         }

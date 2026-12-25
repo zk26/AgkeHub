@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import {
   accountList,
+  accountSetWidgetVisible,
   creditGet,
   creditHistory,
   creditRefreshAll,
@@ -106,6 +107,19 @@ function dataStatusMeta(s: string) {
   if (s === "unsupported") return { text: "平台不支持", cls: "badge-muted" };
   return { text: "异常", cls: "badge-err" };
 }
+
+async function toggleWidgetVisible(acc: Account, visible: boolean) {
+  // 乐观更新，失败回滚
+  const prev = acc.widget_visible;
+  acc.widget_visible = visible;
+  try {
+    await accountSetWidgetVisible(acc.id, visible);
+    pushToast("success", visible ? "已在小组件中展示" : "已从小组件中隐藏");
+  } catch (err) {
+    acc.widget_visible = prev;
+    showError(err, "更新小组件可见性失败");
+  }
+}
 </script>
 
 <template>
@@ -152,9 +166,17 @@ function dataStatusMeta(s: string) {
       <div class="muted" style="margin-top: 4px">
         更新于 {{ fmtTime(creditOf(a)?.updated_at) }}
       </div>
-      <div class="actions-row" style="margin-top: 12px">
+      <div class="actions-row" style="margin-top: 12px; align-items: center">
         <button class="btn btn-sm" @click="refreshOne(a)">刷新</button>
         <button class="btn btn-sm" @click="openHistory(a)">历史</button>
+        <label class="widget-check" title="是否在桌面小组件中展示该账号">
+          <input
+            type="checkbox"
+            :checked="a.widget_visible !== false"
+            @change="toggleWidgetVisible(a, ($event.target as HTMLInputElement).checked)"
+          />
+          小组件展示
+        </label>
       </div>
     </div>
   </div>
@@ -203,5 +225,20 @@ function dataStatusMeta(s: string) {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+.widget-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted, #78909c);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.widget-check input {
+  accent-color: var(--accent, #ec4899);
+  cursor: pointer;
 }
 </style>

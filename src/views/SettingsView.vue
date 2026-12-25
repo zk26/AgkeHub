@@ -15,7 +15,12 @@ import type { SettingsOverview } from "../api/types";
 import { appConfirm, pushToast, showError } from "../stores/ui";
 import { useTheme, THEMES } from "../stores/theme";
 
-const overview = ref<SettingsOverview | null>(null);
+const overview = ref<SettingsOverview>({
+  settings: [],
+  platform_configs: [],
+  widget_has_bg: false,
+  bubble_has_bg: false,
+});
 const loading = ref(true);
 const saving = ref(false);
 const { theme, apply: applyTheme } = useTheme();
@@ -30,12 +35,12 @@ const CRED_FIELDS: Record<string, { name: string; label: string }> = {
 async function load() {
   loading.value = true;
   try {
-    overview.value = await settingsGetAll();
-    try {
-      dataDir.value = await dataDirPath();
-    } catch {
-      dataDir.value = "";
-    }
+    const [data, dir] = await Promise.all([
+      settingsGetAll(),
+      dataDirPath().catch(() => ""),
+    ]);
+    overview.value = data;
+    dataDir.value = dir;
   } catch (err) {
     showError(err, "加载设置失败");
   } finally {
@@ -83,9 +88,9 @@ function defaultFor(key: string): string {
     "app.home_refresh_secs": "0",
     "badge.refresh_secs": "300",
     "widget.refresh_secs": "300",
-    "app.tray_summary": "1",
     "tray_badge.enabled": "0",
     "app.auto_widget": "0",
+    "bubble.opacity": "255",
   };
   return map[key] ?? "";
 }
@@ -136,9 +141,15 @@ async function saveSetting(key: string, value: string) {
   try {
     await settingsSet(key, value);
     // 本地更新对应键值即可，避免全量重载导致界面卡顿
-    const arr = overview.value?.settings as [string, string][] | undefined;
-    if (arr) {
-      const item = arr.find(([k]) => k === key);
+    const arr = overview.value.settings as [string, string][];
+    const item = arr.find(([k]) => k === key);
+    if (key === "widget.bg_image" || key === "bubble.bg_image") {
+      // 大图不回传前端，只用布尔值记录是否已设置
+      if (key === "widget.bg_image") overview.value.widget_has_bg = !!value;
+      else overview.value.bubble_has_bg = !!value;
+      if (item) item[1] = "";
+      else arr.push([key, ""]);
+    } else {
       if (item) item[1] = value;
       else arr.push([key, value]);
     }
@@ -150,9 +161,11 @@ async function saveSetting(key: string, value: string) {
   }
 }
 
-// —— 悬浮窗外观 ——
+// —— 悬浮窗 / 余额气泡外观 ——
 const widgetOpacity = computed(() => Number(settingValue("widget.opacity") || 255));
-const hasBg = computed(() => !!settingValue("widget.bg_image"));
+const bubbleOpacity = computed(() => Number(settingValue("bubble.opacity") || 255));
+const hasBg = computed(() => overview.value.widget_has_bg);
+const hasBubbleBg = computed(() => overview.value.bubble_has_bg);
 
 async function saveWidgetOpacity(v: number) {
   if (!Number.isFinite(v) || v < 60 || v > 255) {
@@ -160,6 +173,14 @@ async function saveWidgetOpacity(v: number) {
     return;
   }
   await saveSetting("widget.opacity", String(Math.round(v)));
+}
+
+async function saveBubbleOpacity(v: number) {
+  if (!Number.isFinite(v) || v < 60 || v > 255) {
+    pushToast("error", "不透明度范围为 24%-100%");
+    return;
+  }
+  await saveSetting("bubble.opacity", String(Math.round(v)));
 }
 
 async function onTextColor(e: Event) {
@@ -171,7 +192,7 @@ async function clearColor() {
   await saveSetting("widget.text_color", "");
 }
 
-async function onBgFile(e: Event) {
+async function onBgFile(e: Event, key: string) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
@@ -205,7 +226,7 @@ async function onBgFile(e: Event) {
       pushToast("error", "图片缩放后仍过大，请选择更简单的图片");
       return;
     }
-    await saveSetting("widget.bg_image", b64);
+    await saveSetting(key, b64);
   } catch (err) {
     showError(err, "处理背景图失败");
   } finally {
@@ -213,8 +234,13 @@ async function onBgFile(e: Event) {
   }
 }
 
-async function clearBg() {
-  await saveSetting("widget.bg_image", "");
+async function clearBg(key: string) {
+  await saveSetting(key, "");
+}
+
+async function resetBubblePosition() {
+  await saveSetting("bubble.position", "");
+  pushToast("success", "余额气泡位置已恢复默认");
 }
 
 async function saveCredential(platformId: string, name: string, value: string) {
@@ -277,8 +303,10 @@ async function openDataDir() {
 </script>
 
 <template>
-  <div v-if="loading" class="muted">加载中…</div>
-  <template v-else>
+  <div v-if="loading" class="muted" style="margin-bottom: 12px; font-size: 12px">
+    正在同步设置…
+  </div>
+  <template>
     <!-- 主题选择 -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">主题选择</div>
@@ -315,10 +343,10 @@ async function openDataDir() {
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
                 style="display: none"
-                @change="onBgFile"
+                @change="onBgFile($event, 'widget.bg_image')"
               />
             </label>
-            <button v-if="hasBg" class="btn btn-sm" @click="clearBg">恢复主题底色</button>
+            <button v-if="hasBg" class="btn btn-sm" @click="clearBg('widget.bg_image')">恢复主题底色</button>
           </div>
         </div>
         <div class="field">
@@ -351,6 +379,50 @@ async function openDataDir() {
       </div>
     </div>
 
+    <!-- 余额气泡外观 -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">
+        <span>余额气泡外观</span>
+        <span class="muted">拖动气泡可自定义位置，背景图 / 不透明度保存后立即生效</span>
+      </div>
+      <div class="grid" style="grid-template-columns: repeat(3, 1fr); gap: 14px">
+        <div class="field">
+          <label>背景图（{{ hasBubbleBg ? "已设置" : "未设置" }}，留空使用默认深色底）</label>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <label class="btn btn-sm" style="cursor: pointer">
+              {{ hasBubbleBg ? "更换图片" : "选择图片" }}
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                style="display: none"
+                @change="onBgFile($event, 'bubble.bg_image')"
+              />
+            </label>
+            <button v-if="hasBubbleBg" class="btn btn-sm" @click="clearBg('bubble.bg_image')">恢复默认底色</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>不透明度（{{ Math.round(bubbleOpacity / 2.55) }}%）</label>
+          <input
+            type="range"
+            min="60"
+            max="255"
+            step="1"
+            style="width: 100%; margin-top: 6px"
+            :value="bubbleOpacity"
+            @change="saveBubbleOpacity(Number(($event.target as HTMLInputElement).value))"
+          />
+        </div>
+        <div class="field">
+          <label>屏幕位置</label>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <span class="muted" style="font-size: 12px">按住气泡拖动调整</span>
+            <button class="btn btn-sm" @click="resetBubblePosition">恢复默认位置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 外观自定义已移除：仅保留上方主题选择 -->
 
     <!-- 关于面板已移至独立的「关于」页面 -->
@@ -358,7 +430,7 @@ async function openDataDir() {
     <!-- 通用设置 -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">通用设置</div>
-      <div class="grid" style="grid-template-columns: repeat(2, 1fr); gap: 12px">
+      <div class="grid compact-grid">
         <div class="field">
           <label>最大并发数</label>
           <select
@@ -473,59 +545,41 @@ async function openDataDir() {
           />
           开机自启动（写入注册表启动项）
         </label>
-        <label class="check-row" style="align-self: end; padding-bottom: 8px">
-          <input
-            type="checkbox"
-            :checked="boolSetting('tray_badge.enabled')"
-            @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '任务栏徽章')"
-          />
-          启动时自动加载状态栏插件
-        </label>
-        <label class="check-row" style="align-self: end; padding-bottom: 8px">
-          <input
-            type="checkbox"
-            :checked="boolSetting('app.auto_widget')"
-            @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
-          />
-          启动时自动加载桌面小插件
-        </label>
       </div>
     </div>
 
-    <!-- 状态栏与插件 -->
+    <!-- 桌面余额小插件（独立开关） -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">
-        <span>状态栏与插件</span>
-        <span class="muted">开关即时生效，无需重启应用</span>
+        <span>桌面余额小插件</span>
+        <span class="muted">半透明悬浮窗，可拖动、可置顶</span>
       </div>
-      <div class="grid-2">
-        <label class="check-row">
-          <input
-            type="checkbox"
-            :checked="boolSetting('app.tray_summary')"
-            @change="(e: Event) => togglePlugin('app.tray_summary', (e.target as HTMLInputElement).checked, '托盘悬浮余额提示')"
-          />
-          托盘悬浮余额提示（鼠标悬浮系统托盘图标查看各账号余额）
-        </label>
-        <label class="check-row">
-          <input
-            type="checkbox"
-            :checked="boolSetting('tray_badge.enabled')"
-            :disabled="pluginBusy === 'tray_badge.enabled'"
-            @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '任务栏余额徽章')"
-          />
-          任务栏余额徽章（圆环额度 + 活跃账号，悬停看详情面板）
-        </label>
-        <label class="check-row">
-          <input
-            type="checkbox"
-            :checked="boolSetting('app.auto_widget')"
-            :disabled="pluginBusy === 'app.auto_widget'"
-            @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
-          />
-          桌面余额小插件（半透明悬浮窗，可拖动、可置顶）
-        </label>
+      <label class="check-row">
+        <input
+          type="checkbox"
+          :checked="boolSetting('app.auto_widget')"
+          :disabled="pluginBusy === 'app.auto_widget'"
+          @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
+        />
+        启用桌面余额小插件
+      </label>
+    </div>
+
+    <!-- 余额气泡（独立开关） -->
+    <div class="panel" style="margin-bottom: 16px">
+      <div class="panel-title">
+        <span>余额气泡</span>
+        <span class="muted">仅悬停时显示详情，拖动气泡可调整位置</span>
       </div>
+      <label class="check-row">
+        <input
+          type="checkbox"
+          :checked="boolSetting('tray_badge.enabled')"
+          :disabled="pluginBusy === 'tray_badge.enabled'"
+          @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '余额气泡')"
+        />
+        启用余额气泡
+      </label>
     </div>
 
     <!-- 平台凭证配置 -->
@@ -644,3 +698,31 @@ async function openDataDir() {
     </div>
   </template>
 </template>
+
+<style scoped>
+.compact-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 14px;
+  align-items: end;
+}
+.compact-grid .field {
+  margin-bottom: 0;
+}
+.compact-grid .field label {
+  margin-bottom: 4px;
+  font-size: 11.5px;
+}
+.compact-grid :deep(.input) {
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+.compact-grid .check-row {
+  font-size: 12px;
+  padding-bottom: 7px;
+}
+@media (max-width: 1100px) {
+  .compact-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

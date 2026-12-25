@@ -62,7 +62,10 @@ async fn run_auto_checkin_round(services: &Services, registry: &Registry) {
     let today = today_date();
     let mut changed = false;
     for account in accounts {
-        if account.auth_status != AuthStatus::Authorized {
+        // 无凭证的未授权账号跳过；已绑定 Token 的账号即使未标记授权也参与自动签到
+        if account.auth_status != AuthStatus::Authorized
+            && services.creds.load_token(&account.id).ok().flatten().is_none()
+        {
             continue;
         }
         let Ok(adapter) = registry.get(&account.platform_id) else {
@@ -81,7 +84,11 @@ async fn run_auto_checkin_round(services: &Services, registry: &Registry) {
             Ok(Some(r)) if r.status == "failed" => continue,
             _ => {}
         }
-        match adapter.execute_checkin(&account.id).await {
+        match crate::adapters::call_with_refresh(adapter.as_ref(), &account.id, || {
+            adapter.execute_checkin(&account.id)
+        })
+        .await
+        {
             Ok(record) => {
                 let msg = match &record.reward {
                     Some(rw) => format!("奖励：{rw}"),
@@ -149,7 +156,11 @@ async fn status_of(
     let today = today_date();
     // 平台声明了 checkin_status 能力 → 查询真实签到状态
     if adapter.capabilities().checkin_status && account.auth_status == AuthStatus::Authorized {
-        if let Ok(info) = adapter.get_checkin_status(&account.id).await {
+        let status = crate::adapters::call_with_refresh(adapter, &account.id, || {
+            adapter.get_checkin_status(&account.id)
+        })
+        .await;
+        if let Ok(info) = status {
             return Ok(info);
         }
     }
@@ -297,7 +308,11 @@ pub async fn checkin_execute(
     let account = get_account(&svc, &account_id)?;
     let adapter = state.registry.get(&account.platform_id)?;
     let caps = adapter.capabilities();
-    if account.auth_status != AuthStatus::Authorized {
+    // 未标记授权但本机已绑定凭证（桌面导入/粘贴 Token）的账号同样放行直签：
+    // 签到不依赖"最近在本机登录过"，过期凭证由 call_with_refresh 自动续期。
+    if account.auth_status != AuthStatus::Authorized
+        && svc.creds.load_token(&account_id)?.is_none()
+    {
         return Err(AgError::auth_required(&account_id));
     }
     if !caps.checkin_automation {
@@ -312,7 +327,10 @@ pub async fn checkin_execute(
     let acc = account.clone();
     let ad = Arc::clone(&adapter);
     let fut = async move {
-        let record = ad.execute_checkin(&acc.id).await?;
+        let record = crate::adapters::call_with_refresh(ad.as_ref(), &acc.id, || {
+            ad.execute_checkin(&acc.id)
+        })
+        .await?;
         services.db.upsert_checkin_record(&record)?;
         // 任务落库后通知前端刷新（仪表盘"今日已签到"、签到页徽章）
         services.emit("checkin://updated", &serde_json::Value::Null);

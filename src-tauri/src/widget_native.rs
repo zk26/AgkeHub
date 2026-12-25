@@ -42,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     LWA_ALPHA, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // 必须是 static：const 原子量每次使用都是新的临时值，存进去会立即丢失
@@ -206,6 +206,10 @@ struct WidgetState {
     text_override: Option<COLORREF>,
     platform: Vec<(String, String, String)>,
     external: Vec<(String, String, String)>,
+    /// 平台账号分组滚动偏移（行数，账号多时滚轮浏览）
+    scroll_p: usize,
+    /// AI 工具余额分组滚动偏移
+    scroll_e: usize,
     updated: String,
     busy: bool,
     topmost: bool,
@@ -418,6 +422,32 @@ fn content_height(st: &WidgetState) -> i32 {
         + half
 }
 
+/// 两个分组在客户区的 y 区间 (平台 top/bottom, 工具 top/bottom)，滚轮命中测试用。
+/// 纵向排布与 content_height() 严格一致。
+fn section_ranges(st: &WidgetState) -> (i32, i32, i32, i32) {
+    let dpi = st.dpi;
+    let row_h = scale(ROW_H, dpi);
+    let gap = scale(3, dpi);
+    let sec_h = scale(SECTION_H, dpi);
+    let pad = scale(PAD, dpi);
+    let half = pad / 2;
+    let title_h = scale(TITLE_H, dpi);
+    let section = |count: usize, max: usize| -> i32 {
+        if count == 0 {
+            sec_h + row_h + half
+        } else {
+            let shown = count.min(max) as i32;
+            let extra = i32::from(count > max);
+            sec_h + shown * (row_h + gap) + extra * row_h + half
+        }
+    };
+    let p_top = half + title_h;
+    let p_h = section(st.platform.len(), MAX_PLATFORM_ROWS);
+    let e_top = p_top + p_h;
+    let e_h = section(st.external.len(), MAX_EXTERNAL_ROWS);
+    (p_top, p_top + p_h, e_top, e_top + e_h)
+}
+
 /// 从 DB 读取最新快照（微秒级，不触网）；同时同步主题配色
 fn reload(st: &mut WidgetState) {
     let theme_id = st
@@ -479,6 +509,9 @@ fn reload(st: &mut WidgetState) {
     filter.enabled = Some(true);
     if let Ok(accounts) = st.svc.db.list_accounts(&filter) {
         for a in accounts {
+            if !a.widget_visible {
+                continue;
+            }
             if let Ok(Some(c)) = st.svc.db.credit_by_account(&a.id) {
                 if let Some(avail) = c.available_credits {
                     platform.push((a.account_name, format_num(avail, &c.unit), a.platform_id.clone()));
@@ -489,7 +522,7 @@ fn reload(st: &mut WidgetState) {
     let mut external = Vec::new();
     if let Ok(entries) = st.svc.db.external_entries_with_balance() {
         for (e, bal, _at) in entries {
-            if e.enabled && e.kind == "balance" {
+            if e.enabled {
                 if let Some(b) = bal {
                     external.push((e.name, format_num(b, &e.currency), String::new()));
                 }
@@ -498,6 +531,9 @@ fn reload(st: &mut WidgetState) {
     }
     st.platform = platform;
     st.external = external;
+    // 数据行数可能减少，滚动偏移收紧到有效范围
+    st.scroll_p = st.scroll_p.min(st.platform.len().saturating_sub(MAX_PLATFORM_ROWS));
+    st.scroll_e = st.scroll_e.min(st.external.len().saturating_sub(MAX_EXTERNAL_ROWS));
     st.updated = chrono::Local::now().format("%H:%M:%S").to_string();
 }
 
@@ -690,6 +726,8 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         text_override: None,
         platform: Vec::new(),
         external: Vec::new(),
+        scroll_p: 0,
+        scroll_e: 0,
         updated: "--:--:--".into(),
         busy: false,
         topmost,
@@ -910,6 +948,45 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            // 账号多时滚轮滚动分组列表（平台 / AI 工具各自独立偏移）
+            if ptr.is_null() {
+                return LRESULT(0);
+            }
+            let st = &mut *ptr;
+            let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+            if delta == 0 {
+                return LRESULT(0);
+            }
+            // lp 为屏幕坐标，需转客户区
+            let mut pt = POINT {
+                x: (lp.0 & 0xFFFF) as u16 as i32,
+                y: ((lp.0 >> 16) & 0xFFFF) as u16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let (p_top, p_bottom, e_top, e_bottom) = section_ranges(st);
+            // 一格滚轮 = 120；每次至少滚 1 行
+            let rows = (delta.unsigned_abs() as isize / 120).max(1);
+            let step = if delta > 0 { -rows } else { rows };
+            let mut scrolled = false;
+            if pt.y >= p_top && pt.y < p_bottom {
+                let max_off = st.platform.len().saturating_sub(MAX_PLATFORM_ROWS) as isize;
+                if max_off > 0 {
+                    st.scroll_p = (st.scroll_p as isize + step).clamp(0, max_off) as usize;
+                    scrolled = true;
+                }
+            } else if pt.y >= e_top && pt.y < e_bottom {
+                let max_off = st.external.len().saturating_sub(MAX_EXTERNAL_ROWS) as isize;
+                if max_off > 0 {
+                    st.scroll_e = (st.scroll_e as isize + step).clamp(0, max_off) as usize;
+                    scrolled = true;
+                }
+            }
+            if scrolled {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wp.0 == TIMER_RELOAD as usize && !ptr.is_null() {
                 let st = &mut *ptr;
@@ -1108,11 +1185,11 @@ unsafe fn paint(hdc: HDC, st: &mut WidgetState) {
 
     draw_section(
         mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
-        "平台账号积分", &st.platform, MAX_PLATFORM_ROWS, &mut y,
+        "平台账号积分", &st.platform, MAX_PLATFORM_ROWS, st.scroll_p, &mut y,
     );
     draw_section(
         mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th,
-        "AI 工具余额", &st.external, MAX_EXTERNAL_ROWS, &mut y,
+        "AI 工具余额", &st.external, MAX_EXTERNAL_ROWS, st.scroll_e, &mut y,
     );
 
     // 更新时间（按钮区上方右侧，次要色）
@@ -1194,6 +1271,7 @@ unsafe fn draw_section(
     label: &str,
     rows: &[(String, String, String)],
     max: usize,
+    offset: usize,
     y: &mut i32,
 ) {
     // 分组标题：强调色圆点 + 文字（对应前端侧边栏的 active 圆点风格）
@@ -1223,9 +1301,9 @@ unsafe fn draw_section(
         *y += row_h + pad / 2;
         return;
     }
-    let shown = rows.len().min(max);
+    let shown = max.min(rows.len().saturating_sub(offset));
     let ls = scale(16, dpi);
-    for (name, val, pid) in rows.iter().take(shown) {
+    for (name, val, pid) in rows.iter().skip(offset).take(shown) {
         let rr = RECT { left: pad, top: *y, right: w - pad, bottom: *y + row_h };
         // 圆角行卡片：面板色填充 + 细边框（与前端 stat-card 一致的层次）
         round_fill(hdc, &rr, scale(6, dpi), th.panel, th.border);
@@ -1268,9 +1346,14 @@ unsafe fn draw_section(
         text(hdc, val, &mut vr, font_body, th.accent, DT_RIGHT);
         *y += row_h + scale(3, dpi);
     }
-    if rows.len() > shown {
+    if rows.len() > max {
         let mut er = RECT { left: pad + 4, top: *y, right: w - pad, bottom: *y + row_h };
-        let more = format!("…还有 {} 个", rows.len() - shown);
+        let end = (offset + shown).min(rows.len());
+        let more = if offset == 0 {
+            format!("…还有 {} 个 · 滚轮查看更多", rows.len() - shown)
+        } else {
+            format!("↕ 第 {}-{}/{} · 滚轮滚动", offset + 1, end, rows.len())
+        };
         text(hdc, &more, &mut er, font_small, th.sub, DT_LEFT);
         *y += row_h;
     }

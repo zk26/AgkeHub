@@ -46,6 +46,8 @@ export interface Account {
   created_at: string;
   updated_at: string;
   last_verified_at: string | null;
+  /** 是否在桌面小组件中展示（默认 true） */
+  widget_visible?: boolean;
 }
 
 export interface CreditInfo {
@@ -316,6 +318,8 @@ export interface PlatformConfigStatus {
 export interface SettingsOverview {
   settings: [string, string][];
   platform_configs: PlatformConfigStatus[];
+  widget_has_bg: boolean;
+  bubble_has_bg: boolean;
 }
 
 /** 统一错误结构 */

@@ -13,6 +13,19 @@ pub struct Db {
     pub path: std::path::PathBuf,
 }
 
+/// 余额气泡专用快照行
+pub struct BadgeAccountRow {
+    pub id: String,
+    pub name: String,
+    pub platform_id: String,
+    pub available: Option<f64>,
+    pub total: Option<f64>,
+    pub unit: String,
+    pub checked: Option<bool>,
+    pub latest: Option<f64>,
+    pub previous: Option<f64>,
+}
+
 impl Db {
     pub fn open(path: &Path) -> AgResult<Self> {
         let conn = Connection::open(path)?;
@@ -52,6 +65,11 @@ impl Db {
             conn.execute_batch(SCHEMA_V3)?;
             conn.pragma_update(None, "user_version", 3)?;
         }
+        if version < 4 {
+            // 小组件可见性：默认全部展示，积分中心卡片可单独隐藏
+            conn.execute_batch(SCHEMA_V4)?;
+            conn.pragma_update(None, "user_version", 4)?;
+        }
         Ok(())
     }
 
@@ -68,8 +86,8 @@ impl Db {
             .unwrap_or(0);
         conn.execute(
             "INSERT INTO accounts (id, platform_id, platform_account_id, account_name, nickname,
-             avatar_url, account_type, group_id, note, auth_status, enabled, created_at, updated_at, last_verified_at, sort_order)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+             avatar_url, account_type, group_id, note, auth_status, enabled, created_at, updated_at, last_verified_at, sort_order, widget_visible)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 a.id,
                 a.platform_id,
@@ -86,6 +104,7 @@ impl Db {
                 a.updated_at,
                 a.last_verified_at,
                 next_sort,
+                a.widget_visible as i64,
             ],
         )?;
         Ok(())
@@ -105,12 +124,22 @@ impl Db {
         Ok(())
     }
 
+    /// 单独更新账号的小组件可见性（积分中心复选框）
+    pub fn set_account_widget_visible(&self, id: &str, visible: bool) -> AgResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE accounts SET widget_visible = ?1, updated_at = ?2 WHERE id = ?3",
+            params![visible as i64, chrono::Local::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_account(&self, a: &Account) -> AgResult<()> {
         let conn = self.conn();
         conn.execute(
             "UPDATE accounts SET platform_account_id=?1, account_name=?2, nickname=?3, avatar_url=?4,
              account_type=?5, group_id=?6, note=?7, auth_status=?8, enabled=?9, updated_at=?10,
-             last_verified_at=?11 WHERE id=?12",
+             last_verified_at=?11, widget_visible=?12 WHERE id=?13",
             params![
                 a.platform_account_id,
                 a.account_name,
@@ -123,6 +152,7 @@ impl Db {
                 a.enabled as i64,
                 a.updated_at,
                 a.last_verified_at,
+                a.widget_visible as i64,
                 a.id,
             ],
         )?;
@@ -172,6 +202,41 @@ impl Db {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// 余额气泡专用快照：一条 SQL 取完账号、额度、今日签到与最近两次余额，避免 UI 线程逐账号查询。
+    pub fn badge_accounts(&self, today: &str) -> AgResult<Vec<BadgeAccountRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.account_name, a.platform_id,
+                    c.available_credits, c.total_credits, COALESCE(c.unit, 'credits'),
+                    (SELECT status FROM checkin_records
+                      WHERE account_id = a.id AND checkin_date = ?1
+                      ORDER BY created_at DESC LIMIT 1),
+                    (SELECT available_credits FROM credit_history
+                      WHERE account_id = a.id ORDER BY recorded_at DESC LIMIT 1),
+                    (SELECT available_credits FROM credit_history
+                      WHERE account_id = a.id ORDER BY recorded_at DESC LIMIT 1 OFFSET 1)
+             FROM accounts a
+             LEFT JOIN credits c ON c.account_id = a.id
+             WHERE a.enabled = 1
+             ORDER BY a.sort_order ASC, a.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![today], |r| {
+            let status: Option<String> = r.get(6)?;
+            Ok(BadgeAccountRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                platform_id: r.get(2)?,
+                available: r.get(3)?,
+                total: r.get(4)?,
+                unit: r.get(5)?,
+                checked: status.map(|s| s == "success"),
+                latest: r.get(7)?,
+                previous: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn delete_account(&self, id: &str) -> AgResult<()> {
@@ -300,17 +365,18 @@ impl Db {
         Ok((rows.collect::<Result<Vec<_>, _>>()?, total))
     }
 
-    /// 按天聚合积分趋势：每个账号每天取当天最后一次刷新的可用余额
-    /// 返回 (本地日期, account_id, platform_id, available_credits)
+    /// 按天聚合积分趋势：每个账号每天取当天最后一次刷新的可用余额与已用额度
+    /// 返回 (本地日期, account_id, platform_id, available_credits, used_credits)
     pub fn list_credit_trend(
         &self,
         days: i64,
-    ) -> AgResult<Vec<(String, String, String, Option<f64>)>> {
+    ) -> AgResult<Vec<(String, String, String, Option<f64>, Option<f64>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT date(recorded_at, 'localtime') AS day, account_id, platform_id, available_credits
+            "SELECT date(recorded_at, 'localtime') AS day, account_id, platform_id, available_credits, used_credits
              FROM credit_history
-             WHERE date(recorded_at, 'localtime') >= date('now', 'localtime', ?1) AND available_credits IS NOT NULL
+             WHERE date(recorded_at, 'localtime') >= date('now', 'localtime', ?1)
+               AND (available_credits IS NOT NULL OR used_credits IS NOT NULL)
              GROUP BY day, account_id
              HAVING recorded_at = MAX(recorded_at)
              ORDER BY day ASC",
@@ -324,6 +390,7 @@ impl Db {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<f64>>(3)?,
+                r.get::<_, Option<f64>>(4)?,
             ))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -732,6 +799,7 @@ fn row_to_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {
         updated_at: r.get("updated_at")?,
         last_verified_at: r.get("last_verified_at")?,
         sort_order: r.get("sort_order").unwrap_or(0),
+        widget_visible: r.get::<_, i64>("widget_visible").unwrap_or(1) != 0,
     })
 }
 
@@ -1162,6 +1230,11 @@ ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
 UPDATE accounts SET sort_order = (
   SELECT COUNT(*) + 1 FROM accounts a2 WHERE a2.created_at > accounts.created_at
 );
+"#;
+
+/// V4：账号在桌面小组件中的可见性（默认展示）
+const SCHEMA_V4: &str = r#"
+ALTER TABLE accounts ADD COLUMN widget_visible INTEGER NOT NULL DEFAULT 1;
 "#;
 
 const SCHEMA_V2: &str = r#"

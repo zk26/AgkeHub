@@ -144,6 +144,9 @@ export const accountDelete = (accountId: string, keepHistory?: boolean) =>
 export const accountReorder = (accountIds: string[]) =>
   call<string>("account_reorder", { account_ids: accountIds });
 
+export const accountSetWidgetVisible = (accountId: string, visible: boolean) =>
+  call<string>("account_set_widget_visible", { account_id: accountId, visible });
+
 export const accountValidate = (accountId: string) =>
   call<string>("account_validate", { account_id: accountId });
 

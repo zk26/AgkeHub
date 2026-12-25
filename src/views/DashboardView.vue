@@ -98,7 +98,10 @@ watch(checkinTick, () => {
   void load();
 });
 
-/** 折线图几何计算：路径、坐标轴刻度、数据点（带悬停提示） */
+/** 折线图几何计算：路径、坐标轴刻度、数据点（带悬停提示）
+ * 语义：总量线 = 总剩余余额（消耗递减）；各账号线 = 累计消耗（递增）。
+ * x 轴以“今天”为中心（右侧留白给未来日期，趋势线随天数向右延伸）。
+ */
 const trendChart = computed(() => {
   const t = trend.value;
   if (!t || t.days.length === 0) return null;
@@ -110,9 +113,12 @@ const trendChart = computed(() => {
   const W = 760, H = 250, padL = 56, padR = 14, padT = 16, padB = 30;
   const yMax = Math.max(...all) * 1.08 || 1;
   const n = t.days.length;
+  // 当天居中：窗口 [-k, +k] 天，k 至少 4 天未来视野
+  const k = Math.max(n - 1, 4);
   const x = (i: number) =>
-    n === 1 ? padL + (W - padL - padR) / 2 : padL + (i * (W - padL - padR)) / (n - 1);
+    padL + ((k + (i - (n - 1))) / (2 * k)) * (W - padL - padR);
   const y = (v: number) => padT + (1 - v / yMax) * (H - padT - padB);
+  const todayX = x(n - 1);
 
   const line = (vals: (number | null)[]) => {
     let d = "";
@@ -137,14 +143,26 @@ const trendChart = computed(() => {
       )
       .filter(Boolean) as { cx: number; cy: number; title: string }[];
 
-  // 横轴日期标签：首尾 + 中间均匀取样
-  const xLabels: { x: number; label: string }[] = [];
-  const step = Math.max(1, Math.ceil(n / 5));
-  for (let i = 0; i < n; i += step) {
-    xLabels.push({ x: x(i), label: t.days[i].slice(5) });
+  // 横轴日期标签：覆盖整个窗口（含右侧未来日期），均匀取样；今天加粗高亮
+  const base = t.days[n - 1].split("-").map(Number);
+  const fmtOffset = (off: number) => {
+    const d = new Date(base[0], base[1] - 1, base[2]);
+    d.setDate(d.getDate() + off);
+    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+  const xLabels: { x: number; label: string; isToday: boolean; future: boolean }[] = [];
+  const slots = 2 * k + 1;
+  const step = Math.max(1, Math.ceil(slots / 6));
+  for (let j = 0; j < slots; j += step) {
+    const off = j - k;
+    xLabels.push({ x: padL + (j / (2 * k)) * (W - padL - padR), label: fmtOffset(off), isToday: off === 0, future: off > 0 });
   }
-  if ((n - 1) % step !== 0) {
-    xLabels.push({ x: x(n - 1), label: t.days[n - 1].slice(5) });
+  if ((slots - 1) % step !== 0) {
+    xLabels.push({ x: padL + W - padL - padR, label: fmtOffset(k), isToday: false, future: true });
+  }
+  // 保证“今天”标签存在（可能未落在取样点上）
+  if (!xLabels.some((l) => l.isToday)) {
+    xLabels.push({ x: todayX, label: fmtOffset(0), isToday: true, future: false });
   }
 
   const yTicks: { y: number; label: string }[] = [];
@@ -157,7 +175,7 @@ const trendChart = computed(() => {
     name: trendAccountName(s.account_id),
     color: SERIES_COLORS[idx % SERIES_COLORS.length],
     d: line(s.values),
-    dots: dots(s.values, trendAccountName(s.account_id)),
+    dots: dots(s.values, `${trendAccountName(s.account_id)} 消耗`),
   }));
 
   return {
@@ -165,8 +183,9 @@ const trendChart = computed(() => {
     H,
     yTicks,
     xLabels,
+    todayX,
     totalD: line(t.total),
-    totalDots: dots(t.total, "全部账号总和"),
+    totalDots: dots(t.total, "总剩余"),
     series,
   };
 });
@@ -551,7 +570,7 @@ onMounted(async () => {  void load();
     <div class="panel" style="margin-top: 16px">
       <div class="panel-title">
         <span>积分趋势</span>
-        <span class="muted" style="margin-left: auto">近 14 天 · 每天 {{ stats?.unit ?? "credits" }}</span>
+        <span class="muted" style="margin-left: auto">近 14 天 · 当天居中 · 总剩余递减 / 消耗递增 · {{ stats?.unit ?? "credits" }}</span>
       </div>
       <div v-if="!trendChart" class="empty" style="padding: 24px 0">
         <div class="empty-icon">↗</div>
@@ -562,11 +581,11 @@ onMounted(async () => {  void load();
         <div class="trend-legend">
           <span class="legend-item">
             <i class="legend-line" style="background: var(--accent)" />
-            全部账号总和
+            总剩余（递减）
           </span>
           <span v-for="s in trendChart.series" :key="s.name" class="legend-item">
             <i class="legend-line" :style="{ background: s.color }" />
-            {{ s.name }}
+            {{ s.name }} 消耗
           </span>
         </div>
         <svg
@@ -584,12 +603,19 @@ onMounted(async () => {  void load();
               {{ tick.label }}
             </text>
           </g>
+          <!-- 当天参考线（x 轴以今天为中心） -->
+          <line
+            :x1="trendChart.todayX" :x2="trendChart.todayX"
+            :y1="16" :y2="trendChart.H - 30"
+            stroke="var(--accent)" stroke-width="1" stroke-dasharray="4 4" opacity="0.4"
+          />
           <!-- 横轴日期 -->
           <text
             v-for="lb in trendChart.xLabels" :key="'x' + lb.x"
             :x="lb.x" :y="trendChart.H - 8" text-anchor="middle" class="trend-tick"
+            :style="lb.isToday ? 'fill: var(--accent); font-weight: 700' : lb.future ? 'opacity: 0.45' : ''"
           >
-            {{ lb.label }}
+            {{ lb.isToday ? `今天 ${lb.label}` : lb.label }}
           </text>
           <!-- 每账号曲线 -->
           <path

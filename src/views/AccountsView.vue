@@ -66,36 +66,71 @@ watch(showGroupModal, (v) => {
   if (v) nextTick(() => groupNameInput.value?.focus());
 });
 
-// ============ HTML5 拖拽排序 ============
+// ============ 行内操作「⋯」溢出菜单 ============
+const moreId = ref<string | null>(null);
+function toggleMore(id: string) {
+  moreId.value = moreId.value === id ? null : id;
+}
+function closeMore() {
+  moreId.value = null;
+}
+onMounted(() => document.addEventListener("click", closeMore));
+onUnmounted(() => document.removeEventListener("click", closeMore));
+
+// ============ 指针拖拽排序 ============
+// HTML5 DnD 在 WebView2 里 dragover 重排会销毁拖拽元素导致拖拽中断，
+// 因此改用 pointerdown/pointermove/pointerup 自实现：重排只改数据，不依赖拖拽会话。
 const dragFromId = ref<string | null>(null);
+const dragOverId = ref<string | null>(null);
+let dragStartOrder: string[] = [];
 
 /** 有筛选条件时不允许拖拽（顺序持久化基于全列表） */
 function canDrag(): boolean {
   return filtered.value.length === accounts.value.length && accounts.value.length > 1;
 }
 
-function onDragStart(e: DragEvent, id: string) {
-  if (!canDrag()) {
-    e.preventDefault();
-    return;
-  }
-  dragFromId.value = id;
-  if (e.dataTransfer) {
-    e.dataTransfer.setData("text/plain", id);
-    e.dataTransfer.effectAllowed = "move";
-  }
+function rowIdAt(x: number, y: number): string | null {
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  return el?.closest("tr[data-acc-id]")?.getAttribute("data-acc-id") ?? null;
 }
 
-/** dragenter 重排：把被拖行移到目标行位置 */
-function onDragOver(overId: string) {
-  if (!dragFromId.value || overId === dragFromId.value) return;
+function onHandlePointerDown(e: PointerEvent, id: string) {
+  if (!canDrag() || e.button !== 0) return;
+  e.preventDefault();
+  dragFromId.value = id;
+  dragOverId.value = id;
+  dragStartOrder = accounts.value.map((a) => a.id);
+  window.addEventListener("pointermove", onHandlePointerMove);
+  window.addEventListener("pointerup", onHandlePointerUp);
+  window.addEventListener("pointercancel", onHandlePointerUp);
+}
+
+function onHandlePointerMove(e: PointerEvent) {
+  if (!dragFromId.value) return;
+  const overId = rowIdAt(e.clientX, e.clientY);
+  if (!overId || overId === dragFromId.value) return;
   const ids = accounts.value.map((a) => a.id);
   const from = ids.indexOf(dragFromId.value);
   const to = ids.indexOf(overId);
   if (from >= 0 && to >= 0 && from !== to) {
     const [moved] = accounts.value.splice(from, 1);
     accounts.value.splice(to, 0, moved);
+    dragOverId.value = overId;
   }
+}
+
+async function onHandlePointerUp() {
+  window.removeEventListener("pointermove", onHandlePointerMove);
+  window.removeEventListener("pointerup", onHandlePointerUp);
+  window.removeEventListener("pointercancel", onHandlePointerUp);
+  const fromId = dragFromId.value;
+  dragFromId.value = null;
+  dragOverId.value = null;
+  if (!fromId) return;
+  // 点一下没拖动则不写库
+  const now = accounts.value.map((a) => a.id);
+  if (now.join("\n") === dragStartOrder.join("\n")) return;
+  await saveOrder();
 }
 
 async function saveOrder() {
@@ -107,19 +142,6 @@ async function saveOrder() {
   } finally {
     await load();
   }
-}
-
-async function onDrop() {
-  if (!dragFromId.value) return;
-  dragFromId.value = null;
-  await saveOrder();
-}
-
-/** 拖动中断（松手在表格外部）也保存 */
-async function onDragEnd() {
-  if (!dragFromId.value) return;
-  dragFromId.value = null;
-  await saveOrder();
 }
 
 // ============ 账号查询频率设置（优先级高于全局刷新） ============
@@ -648,7 +670,7 @@ async function submitGroup() {
           <th>授权状态</th>
           <th>平台账号 ID</th>
           <th>启用</th>
-          <th style="width: 300px">操作</th>
+          <th style="width: 190px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -656,16 +678,12 @@ async function submitGroup() {
           v-for="a in filtered"
           :key="a.id"
           :data-acc-id="a.id"
-          :class="{ 'row-dragging': dragFromId === a.id }"
-          @dragover.prevent="onDragOver(a.id)"
-          @drop.prevent="onDrop"
+          :class="{ 'row-dragging': dragFromId === a.id, 'row-dragover': dragOverId === a.id && dragFromId && dragFromId !== a.id }"
         >
           <td
             class="drag-cell"
-            draggable="true"
             title="拖动调整账号顺序（需清空筛选）"
-            @dragstart="onDragStart($event, a.id)"
-            @dragend="onDragEnd"
+            @pointerdown="onHandlePointerDown($event, a.id)"
           >⠿</td>
           <td>
             <div style="display: flex; align-items: center; gap: 10px">
@@ -692,31 +710,30 @@ async function submitGroup() {
             </button>
           </td>
           <td>
-            <div class="row-actions">
-              <div class="actions-row">
+            <div class="act-bar">
+              <button class="btn btn-xs" title="校验授权" @click="doValidate(a)">校验</button>
+              <button class="btn btn-xs" title="刷新 Token" @click="doRefreshToken(a)">Token</button>
+              <button class="btn btn-xs" title="编辑账号" @click="editing = a">编辑</button>
+              <div class="act-more">
                 <button
-                  v-if="a.platform_id !== 'trae_enterprise'"
-                  class="btn btn-sm"
-                  @click="startAuthorize(a)"
-                >
-                  授权
-                </button>
-                <button class="btn btn-sm" @click="doValidate(a)">校验</button>
-                <button class="btn btn-sm" @click="doRefreshToken(a)">刷新Token</button>
-                <button class="btn btn-sm" @click="doDisconnect(a)">断开</button>
-                <button
-                  v-if="a.platform_id === 'trae_enterprise'"
-                  class="btn btn-sm"
-                  @click="traeListUsers(a)"
-                >
-                  成员
-                </button>
-              </div>
-              <div class="actions-row">
-                <button class="btn btn-sm" @click="doRevoke(a)">撤销</button>
-                <button class="btn btn-sm" @click="editing = a">编辑</button>
-                <button class="btn btn-sm" @click="openFreq(a)">频率</button>
-                <button class="btn btn-sm btn-danger" @click="doDelete(a)">删除</button>
+                  class="btn btn-xs act-dots"
+                  title="更多操作"
+                  @click.stop="toggleMore(a.id)"
+                >⋯</button>
+                <div v-if="moreId === a.id" class="act-menu" @click.stop>
+                  <button
+                    v-if="a.platform_id !== 'trae_enterprise'"
+                    @click="startAuthorize(a); closeMore()"
+                  >授权</button>
+                  <button @click="doDisconnect(a); closeMore()">断开</button>
+                  <button @click="doRevoke(a); closeMore()">撤销</button>
+                  <button @click="openFreq(a); closeMore()">频率</button>
+                  <button
+                    v-if="a.platform_id === 'trae_enterprise'"
+                    @click="traeListUsers(a); closeMore()"
+                  >成员</button>
+                  <button class="danger" @click="doDelete(a); closeMore()">删除</button>
+                </div>
               </div>
             </div>
           </td>
@@ -1062,6 +1079,7 @@ async function submitGroup() {
   color: var(--text-2);
   cursor: grab;
   user-select: none;
+  touch-action: none;
   font-size: 14px;
   text-align: center;
 }
@@ -1072,6 +1090,10 @@ async function submitGroup() {
 .row-dragging .drag-cell {
   cursor: grabbing;
   color: var(--accent);
+}
+.row-dragover {
+  background: var(--accent-soft, rgba(0, 0, 0, 0.03));
+  box-shadow: inset 0 2px 0 var(--accent);
 }
 
 .acc-name {
@@ -1095,8 +1117,59 @@ async function submitGroup() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.row-actions {
-  flex-wrap: wrap;
-  gap: 6px;
+
+/* 行内操作：单行紧凑按钮 + ⋯ 溢出菜单 */
+.act-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  border-radius: 6px;
+}
+.act-dots {
+  min-width: 26px;
+  letter-spacing: 1px;
+}
+.act-more {
+  position: relative;
+}
+.act-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  min-width: 96px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+.act-menu button {
+  border: 0;
+  background: transparent;
+  text-align: left;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text, #333);
+}
+.act-menu button:hover {
+  background: var(--hover, rgba(0, 0, 0, 0.05));
+}
+.act-menu button.danger {
+  color: #e5484d;
+}
+.act-menu button.danger:hover {
+  background: rgba(229, 72, 77, 0.1);
 }
 </style>

@@ -42,6 +42,7 @@ pub fn account_add(
         updated_at: now,
         last_verified_at: None,
         sort_order: 0,
+        widget_visible: true,
     };
     state.services.db.insert_account(&account)?;
     logger::log_event(
@@ -75,6 +76,20 @@ pub fn account_reorder(
 ) -> AgResult<ApiResponse<String>> {
     state.services.db.set_account_orders(&account_ids)?;
     Ok(ApiResponse::ok("排序已保存".to_string()))
+}
+
+/// 切换账号是否在桌面小组件中展示（积分中心卡片复选框）
+#[tauri::command]
+pub fn account_set_widget_visible(
+    state: State<'_, AppState>,
+    account_id: String,
+    visible: bool,
+) -> AgResult<ApiResponse<String>> {
+    state
+        .services
+        .db
+        .set_account_widget_visible(&account_id, visible)?;
+    Ok(ApiResponse::ok("已更新小组件可见性".to_string()))
 }
 
 #[tauri::command]
@@ -248,6 +263,7 @@ pub async fn account_import_desktop(
             updated_at: now,
             last_verified_at: None,
             sort_order: 0,
+            widget_visible: true,
         };
         // 先入库占位（Pending），否则 apply_credentials 内部的状态更新会因账号不存在而失败
         if let Err(e) = state.services.db.insert_account(&account) {

@@ -26,7 +26,7 @@ import type {
   ExternalProvider,
   ExternalTransaction,
 } from "../api/types";
-import { fmtTime } from "../utils/status";
+import { fmtNum, fmtTime } from "../utils/status";
 import { appConfirm, pushToast, showError } from "../stores/ui";
 import Modal from "../components/Modal.vue";
 import EmptyState from "../components/EmptyState.vue";
@@ -375,7 +375,7 @@ onMounted(load);
       <div class="muted" style="margin-bottom: 6px">平台账号积分（来自账号管理）：</div>
       <div class="actions-row" style="flex-wrap: wrap">
         <span v-for="p in platformBalances" :key="p.account_id" class="badge badge-muted" style="margin-right: 8px">
-          {{ p.account_name }}：{{ p.available_credits ?? "-" }} {{ p.unit }}
+          {{ p.account_name }}：{{ fmtNum(p.available_credits) }} {{ p.unit }}
         </span>
       </div>
     </div>
@@ -416,7 +416,7 @@ onMounted(load);
             <span v-if="!e.enabled" class="badge badge-warn">已停用</span>
           </td>
           <td style="font-size: 16px; font-weight: 600">
-            {{ e.balance ?? "-" }}
+            {{ fmtNum(e.balance) }}
             <span class="muted" style="font-size: 12px">{{ e.currency }}</span>
           </td>
           <td class="muted">{{ e.balance_source ? sourceLabel(e.balance_source) : "-" }}</td>
@@ -580,7 +580,7 @@ onMounted(load);
       </thead>
       <tbody>
         <tr v-for="r in records" :key="r.id">
-          <td>{{ r.balance ?? "-" }} {{ r.currency }}</td>
+          <td>{{ fmtNum(r.balance) }} {{ r.currency }}</td>
           <td class="muted">{{ sourceLabel(r.source) }}</td>
           <td class="muted">{{ r.remark ?? "-" }}</td>
           <td class="muted">{{ fmtTime(r.recorded_at) }}</td>
@@ -595,8 +595,8 @@ onMounted(load);
       <tbody>
         <tr v-for="t in transactions" :key="t.id">
           <td>{{ txLabel(t.tx_type) }}</td>
-          <td :style="t.amount < 0 ? 'color:#e5484d' : 'color:#2e7d32'">{{ t.amount }} {{ t.currency }}</td>
-          <td>{{ t.balance_after ?? "-" }}</td>
+          <td :style="t.amount < 0 ? 'color:#e5484d' : 'color:#2e7d32'">{{ fmtNum(t.amount) }} {{ t.currency }}</td>
+          <td>{{ fmtNum(t.balance_after) }}</td>
           <td class="muted">{{ t.remark ?? "-" }}</td>
           <td class="muted">{{ fmtTime(t.created_at) }}</td>
         </tr>

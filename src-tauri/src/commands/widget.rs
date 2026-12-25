@@ -28,7 +28,7 @@ pub fn widget_open_main(app: AppHandle) -> AgResult<String> {
     Ok("已打开主窗口".to_string())
 }
 
-/// 切换任务栏余额徽章（设置页开关）
+/// 切换余额气泡（设置页开关）
 #[tauri::command]
 pub fn tray_badge_toggle(app: AppHandle) -> AgResult<String> {
     crate::tray_badge::toggle_badge_impl(&app)
@@ -46,52 +46,5 @@ pub fn show_main(app: &AppHandle) {
         let _ = main.show();
         let _ = main.unminimize();
         let _ = main.set_focus();
-    }
-}
-
-/// 托盘悬浮提示：各账号余额概览（开关 app.tray_summary，默认开）
-pub fn update_tray_summary(svc: &std::sync::Arc<crate::services::Services>) {
-    use crate::models::AccountFilter;
-    let app = match svc.app.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        Some(a) => a,
-        None => return,
-    };
-    let enabled = svc
-        .db
-        .get_setting("app.tray_summary")
-        .map(|s| s != "0")
-        .unwrap_or(true);
-    let tip = if enabled {
-        let mut f = AccountFilter::default();
-        f.enabled = Some(true);
-        let mut parts: Vec<String> = Vec::new();
-        if let Ok(accounts) = svc.db.list_accounts(&f) {
-            for a in accounts {
-                if let Ok(Some(c)) = svc.db.credit_by_account(&a.id) {
-                    if let Some(avail) = c.available_credits {
-                        parts.push(format!(
-                            "{} {}",
-                            a.account_name,
-                            crate::widget_native::format_num(avail, &c.unit)
-                        ));
-                    }
-                }
-            }
-        }
-        if parts.is_empty() {
-            "Agkehub — 暂无余额数据，刷新积分后显示概览".to_string()
-        } else {
-            // Windows 托盘提示上限 128 字符，超长截断
-            let mut s = format!("AgkeHub：{}", parts.join(" | "));
-            if s.chars().count() > 118 {
-                s = s.chars().take(116).collect::<String>() + "…";
-            }
-            s
-        }
-    } else {
-        "Agkehub — 多平台 AI 账号管理中心".to_string()
-    };
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some(tip));
     }
 }
