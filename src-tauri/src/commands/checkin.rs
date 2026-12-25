@@ -154,8 +154,11 @@ async fn status_of(
     account: &Account,
 ) -> AgResult<CheckinStatusInfo> {
     let today = today_date();
-    // 平台声明了 checkin_status 能力 → 查询真实签到状态
-    if adapter.capabilities().checkin_status && account.auth_status == AuthStatus::Authorized {
+    // 平台声明了 checkin_status 能力 → 查询真实签到状态（未标记授权但已绑 Token 的账号同样可查）
+    if adapter.capabilities().checkin_status
+        && (account.auth_status == AuthStatus::Authorized
+            || svc.creds.load_token(&account.id).ok().flatten().is_some())
+    {
         let status = crate::adapters::call_with_refresh(adapter, &account.id, || {
             adapter.get_checkin_status(&account.id)
         })

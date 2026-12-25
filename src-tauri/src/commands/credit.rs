@@ -222,14 +222,18 @@ pub(crate) async fn run_batch_refresh(
             });
             continue;
         }
-        if account.auth_status != AuthStatus::Authorized {
+        // 未标记授权但已绑定凭证（导入/粘贴 Token）的账号同样放行：
+        // 积分查询不依赖"最近在本机登录过"，过期凭证由 call_with_refresh 自动续期
+        if account.auth_status != AuthStatus::Authorized
+            && svc.creds.load_token(&account.id).ok().flatten().is_none()
+        {
             items.push(CreditRefreshItem {
                 account_id: account.id.clone(),
                 task_id: None,
                 ok: false,
                 credit: None,
                 error_code: Some("AUTH_REQUIRED".to_string()),
-                error_message: Some("账号尚未完成授权".to_string()),
+                error_message: Some("账号尚未完成授权，且未绑定 Token".to_string()),
             });
             continue;
         }
