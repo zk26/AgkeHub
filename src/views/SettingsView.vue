@@ -23,6 +23,7 @@ const overview = ref<SettingsOverview>({
 });
 const loading = ref(true);
 const saving = ref(false);
+const loadError = ref("");
 const { theme, apply: applyTheme } = useTheme();
 
 // 凭证输入
@@ -34,15 +35,28 @@ const CRED_FIELDS: Record<string, { name: string; label: string }> = {
 
 async function load() {
   loading.value = true;
+  loadError.value = "";
   try {
+    // 2.5 秒兜底超时：设置页绝不因慢速检测（凭据管理器等）卡死在"正在同步设置…"
     const [data, dir] = await Promise.all([
-      settingsGetAll(),
+      Promise.race([
+        settingsGetAll(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("设置读取超时，已先显示默认值")), 2500),
+        ),
+      ]),
       dataDirPath().catch(() => ""),
     ]);
-    overview.value = data;
+    overview.value = {
+      settings: data?.settings ?? [],
+      platform_configs: data?.platform_configs ?? [],
+      widget_has_bg: !!data?.widget_has_bg,
+      bubble_has_bg: !!data?.bubble_has_bg,
+    };
     dataDir.value = dir;
   } catch (err) {
-    showError(err, "加载设置失败");
+    loadError.value = err instanceof Error ? err.message : String(err);
+    showError(err, "加载设置失败，可点击重试");
   } finally {
     loading.value = false;
   }
@@ -91,6 +105,10 @@ function defaultFor(key: string): string {
     "tray_badge.enabled": "0",
     "app.auto_widget": "0",
     "bubble.opacity": "255",
+    "bubble.width": "148",
+    "bubble.height": "42",
+    "bubble.content": "balance_pct",
+    "bubble.topmost": "1",
   };
   return map[key] ?? "";
 }
@@ -306,6 +324,14 @@ async function openDataDir() {
   <div v-if="loading" class="muted" style="margin-bottom: 12px; font-size: 12px">
     正在同步设置…
   </div>
+  <div
+    v-if="loadError"
+    class="panel"
+    style="margin-bottom: 12px; display: flex; align-items: center; gap: 10px"
+  >
+    <span class="muted" style="font-size: 12px">设置读取未完成：{{ loadError }}</span>
+    <button class="btn btn-sm" style="margin-left: auto" @click="load">重试</button>
+  </div>
   <template>
     <!-- 主题选择 -->
     <div class="panel" style="margin-bottom: 16px">
@@ -419,6 +445,52 @@ async function openDataDir() {
             <span class="muted" style="font-size: 12px">按住气泡拖动调整</span>
             <button class="btn btn-sm" @click="resetBubblePosition">恢复默认位置</button>
           </div>
+        </div>
+        <div class="field">
+          <label>宽度（像素，{{ currentSetting("bubble.width") }}）</label>
+          <input
+            class="input"
+            type="number"
+            min="100"
+            max="400"
+            :value="currentSetting('bubble.width')"
+            @change="(e: Event) => saveSetting('bubble.width', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>高度（像素，{{ currentSetting("bubble.height") }}）</label>
+          <input
+            class="input"
+            type="number"
+            min="28"
+            max="120"
+            :value="currentSetting('bubble.height')"
+            @change="(e: Event) => saveSetting('bubble.height', (e.target as HTMLInputElement).value)"
+          />
+        </div>
+        <div class="field">
+          <label>显示内容</label>
+          <select
+            class="input"
+            :value="currentSetting('bubble.content')"
+            @change="(e: Event) => saveSetting('bubble.content', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="balance_pct">余额 · 百分比（默认）</option>
+            <option value="balance">仅余额</option>
+            <option value="balance_name">余额 · 账号名</option>
+            <option value="name_balance_pct">账号名 · 余额 · 百分比</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>窗口置顶</label>
+          <select
+            class="input"
+            :value="currentSetting('bubble.topmost')"
+            @change="(e: Event) => saveSetting('bubble.topmost', (e.target as HTMLSelectElement).value)"
+          >
+            <option value="1">置顶（默认）</option>
+            <option value="0">不置顶</option>
+          </select>
         </div>
       </div>
     </div>

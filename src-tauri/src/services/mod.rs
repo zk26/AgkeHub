@@ -28,6 +28,13 @@ pub const SET_WIDGET_TOPMOST: &str = "widget.topmost";
 pub const SET_BUBBLE_BG_IMAGE: &str = "bubble.bg_image";
 pub const SET_BUBBLE_OPACITY: &str = "bubble.opacity";
 pub const SET_BUBBLE_POSITION: &str = "bubble.position";
+/// 余额气泡尺寸（像素）：默认高 42（旧值 34 的 1.25 倍）、宽 148
+pub const SET_BUBBLE_WIDTH: &str = "bubble.width";
+pub const SET_BUBBLE_HEIGHT: &str = "bubble.height";
+/// 余额气泡显示内容：balance_pct（余额·百分比，默认）/ balance / balance_name / name_balance_pct
+pub const SET_BUBBLE_CONTENT: &str = "bubble.content";
+/// 余额气泡是否置顶（"1" 开，默认）
+pub const SET_BUBBLE_TOPMOST: &str = "bubble.topmost";
 /// 余额气泡开关（"1" 开 / "0" 关）
 pub const SET_TRAY_BADGE: &str = "tray_badge.enabled";
 /// 主页自动刷新间隔（秒，0 = 关闭）
@@ -55,6 +62,10 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_BUBBLE_BG_IMAGE,
     SET_BUBBLE_OPACITY,
     SET_BUBBLE_POSITION,
+    SET_BUBBLE_WIDTH,
+    SET_BUBBLE_HEIGHT,
+    SET_BUBBLE_CONTENT,
+    SET_BUBBLE_TOPMOST,
     SET_TRAY_BADGE,
     SET_HOME_REFRESH_SECS,
     SET_BADGE_REFRESH_SECS,
@@ -71,6 +82,10 @@ pub fn default_setting(key: &str) -> Option<&'static str> {
         SET_HOME_REFRESH_SECS => Some("0"),
         SET_BADGE_REFRESH_SECS => Some("300"),
         SET_WIDGET_REFRESH_SECS => Some("300"),
+        SET_BUBBLE_WIDTH => Some("148"),
+        SET_BUBBLE_HEIGHT => Some("42"),
+        SET_BUBBLE_CONTENT => Some("balance_pct"),
+        SET_BUBBLE_TOPMOST => Some("1"),
         _ => None,
     }
 }

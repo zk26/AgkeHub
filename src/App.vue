@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { invoke } from "@tauri-apps/api/core";
 import { onOauthCallback, onCheckinUpdated, accountAuthorizationCallback } from "./api";
-import { pushToast, showError, useToasts, bumpCheckin, setUpdateState, updateAvailable, updateLatestVersion } from "./stores/ui";
+import { pushToast, showError, useToasts, bumpCheckin, setUpdateState, updateAvailable, updateLatestVersion, appVersion } from "./stores/ui";
 import { useTheme } from "./stores/theme";
 import Illustration from "./components/Illustration.vue";
 import ConfirmHost from "./components/ConfirmHost.vue";
@@ -116,7 +116,7 @@ void invoke;
       <button class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : '点击查看关于页'" @click="goAbout">
         <span class="footer-title">多平台 AI 账号管理中心</span>
         <span class="ver-chip" :class="{ 'has-update': updateAvailable }">
-          {{ updateAvailable ? `v${updateLatestVersion}` : "v2.0.8" }}
+          {{ updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
         </span>
       </button>
     </aside>

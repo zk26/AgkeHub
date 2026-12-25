@@ -20,6 +20,56 @@ pub const API_BASE: &str = "https://api.trae.cn";
 /// TRAE 桌面端 Token 交换使用的 ClientID
 const EXCHANGE_CLIENT_ID: &str = "ono9krqynydwx5";
 
+/// 解析 JWT payload（不验签，仅提取身份声明；非 JWT 时返回 None）
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    if payload.len() < 8 {
+        return None;
+    }
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+fn claim_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        if let Some(n) = v.get(*k).and_then(|x| x.as_i64()) {
+            return Some(n.to_string());
+        }
+    }
+    None
+}
+
+/// 从 Token 的 JWT 声明提取用户 ID。
+/// 粘贴 Token 账号常缺 user_id → x-user-id 头缺失、RefreshToken 交换 UserID 为空，
+/// 是“非桌面登录账号接口签到 401”的根因，这里自动补全。
+fn jwt_user_id(token: &str) -> Option<String> {
+    let c = jwt_claims(token)?;
+    claim_str(
+        &c,
+        &[
+            "user_id",
+            "userId",
+            "uid",
+            "open_id",
+            "openId",
+            "sub",
+            "account_id",
+            "accountId",
+        ],
+    )
+}
+
 pub struct TraeAdapter {
     services: Arc<Services>,
 }
@@ -40,7 +90,12 @@ impl TraeAdapter {
         }
         h.push(("x-device-brand".to_string(), "Agkehub".to_string()));
         h.push(("x-device-type".to_string(), "desktop".to_string()));
-        if let Some(uid) = bundle.open_id.clone().or_else(|| bundle.extra_str("user_id")) {
+        if let Some(uid) = bundle
+            .open_id
+            .clone()
+            .or_else(|| bundle.extra_str("user_id"))
+            .or_else(|| jwt_user_id(&bundle.access_token))
+        {
             h.push(("x-user-id".to_string(), uid));
         }
         h
@@ -215,7 +270,14 @@ impl TraeAdapter {
                 AgError::user_action("该账号没有 RefreshToken，无法自动刷新，请重新粘贴 Token")
                     .with_platform("trae")
             })?;
-        let user_id = bundle.open_id.clone().or_else(|| bundle.extra_str("user_id"));
+        // UserID 必须与 Token 归属一致，否则交换出的 Token 无法通过鉴权（401）：
+        // 粘贴 Token 账号缺 user_id 时从 JWT 声明自动提取（含 RefreshToken 自身）
+        let user_id = bundle
+            .open_id
+            .clone()
+            .or_else(|| bundle.extra_str("user_id"))
+            .or_else(|| jwt_user_id(&bundle.access_token))
+            .or_else(|| bundle.refresh_token.as_deref().and_then(jwt_user_id));
         // 第一轮：换取中间凭据
         let first = self.exchange_once(&refresh, user_id.as_deref()).await?;
         let mid_refresh = first
@@ -315,6 +377,14 @@ impl PlatformAdapter for TraeAdapter {
         }
         if let Some(uid) = credentials.get("user_id").and_then(|v| v.as_str()) {
             bundle.open_id = Some(uid.trim().to_string());
+        }
+        // 粘贴单个 Token 也能接口直签：user_id 缺失时从 JWT 声明自动补全
+        //（x-user-id 头与 RefreshToken 交换 UserID 都依赖它，缺失即 401）
+        if bundle.open_id.is_none() {
+            if let Some(uid) = jwt_user_id(&bundle.access_token) {
+                bundle.set_extra("user_id", uid.clone());
+                bundle.open_id = Some(uid);
+            }
         }
 
         // 先保存再校验：凭据保留在本地，校验只决定授权状态，不阻塞账号创建。

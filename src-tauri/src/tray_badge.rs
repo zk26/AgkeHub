@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    GWLP_USERDATA, HWND_TOPMOST, HTCAPTION, IDC_ARROW, IDC_HAND, LWA_ALPHA,
+    GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, HTCAPTION, IDC_ARROW, IDC_HAND, LWA_ALPHA,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER,
@@ -61,7 +61,8 @@ const BG_IMAGE_KEY: &str = "bubble.bg_image";
 const OPACITY_KEY: &str = "bubble.opacity";
 
 const BADGE_W: i32 = 148;
-const BADGE_H: i32 = 34;
+/// 默认高度 42 = 旧版 34 的 1.25 倍（可用 bubble.height / bubble.width 调整）
+const BADGE_H: i32 = 42;
 const PANEL_W: i32 = 430;
 const PANEL_H: i32 = 560;
 
@@ -247,6 +248,52 @@ unsafe fn reload_appearance(st: &mut BadgeState, badge: HWND, panel: HWND) {
         .unwrap_or(255);
     let _ = SetLayeredWindowAttributes(badge, COLORREF(0), st.alpha, LWA_ALPHA);
     let _ = SetLayeredWindowAttributes(panel, COLORREF(0), st.alpha, LWA_ALPHA);
+
+    // 尺寸：bubble.width / bubble.height（默认高 42 = 旧版 34 的 1.25 倍）
+    let bw: i32 = st
+        .svc
+        .db
+        .get_setting("bubble.width")
+        .and_then(|s| s.parse().ok())
+        .map(|n: i32| n.clamp(100, 400))
+        .unwrap_or(BADGE_W);
+    let bh: i32 = st
+        .svc
+        .db
+        .get_setting("bubble.height")
+        .and_then(|s| s.parse().ok())
+        .map(|n: i32| n.clamp(28, 120))
+        .unwrap_or(BADGE_H);
+    let _ = SetWindowPos(
+        badge,
+        None,
+        0,
+        0,
+        scale(bw, st.dpi),
+        scale(bh, st.dpi),
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    // 置顶偏好：bubble.topmost（默认置顶）
+    let topmost = st
+        .svc
+        .db
+        .get_setting("bubble.topmost")
+        .map(|s| s != "0")
+        .unwrap_or(true);
+    let flag = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    let _ = SetWindowPos(
+        badge,
+        Some(flag),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
 
     // 自定义位置；留空 = 默认任务栏右上角（工作区底部上方，避开时钟）
     let mut br = RECT::default();
@@ -1058,8 +1105,22 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
         right: rc.right - scale(8, st.dpi),
         bottom: rc.bottom,
     };
+    // 显示内容：bubble.content（balance_pct 默认 / balance / balance_name / name_balance_pct）
+    let content = st
+        .svc
+        .db
+        .get_setting("bubble.content")
+        .unwrap_or_else(|| "balance_pct".to_string());
     let label = match active {
-        Some(r) => format!("{} · {}%", balance_text(r), pct),
+        Some(r) => {
+            let bal = balance_text(r);
+            match content.as_str() {
+                "balance" => bal,
+                "balance_name" => format!("{} · {}", bal, r.name),
+                "name_balance_pct" => format!("{} · {} · {}%", r.name, bal, pct),
+                _ => format!("{} · {}%", bal, pct),
+            }
+        }
         None => "暂无数据".to_string(),
     };
     text(hdc, &label, &mut (tr.clone()), st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

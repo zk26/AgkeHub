@@ -97,6 +97,20 @@ export function bumpCheckin() {
 export const updateAvailable = ref(false);
 export const updateLatestVersion = ref("");
 
+/** 当前应用版本（从 tauri.conf.json 读取，避免硬编码过期） */
+export const appVersion = ref("2.0.10");
+
+export async function loadAppVersion() {
+  try {
+    const { getVersion } = await import("@tauri-apps/api/app");
+    appVersion.value = await getVersion();
+  } catch {
+    /* 读取失败保留默认值 */
+  }
+}
+// 模块加载即读取真实版本号（侧栏/关于页共用，避免硬编码过期）
+void loadAppVersion();
+
 export function setUpdateState(latest: string | null) {
   updateLatestVersion.value = latest ?? "";
   updateAvailable.value = !!latest;

@@ -28,6 +28,7 @@ pub struct SettingsOverview {
 /// 读取全部设置与平台配置状态。
 /// 必须 async + spawn_blocking：config_ready() 会读 Windows 凭据管理器，
 /// 同步命令在主线程执行会卡住整个 UI（设置页"加载中"卡死的根因）。
+/// 平台配置状态另有 400ms 预算 + 内存缓存：凭据管理器再慢也拖不死设置页。
 #[tauri::command]
 pub async fn settings_get_all(
     state: State<'_, AppState>,
@@ -54,17 +55,7 @@ pub async fn settings_get_all(
         }
         let mut platform_configs = Vec::new();
         for adapter in registry.list() {
-            let info = adapter.info();
-            let ready = adapter.config_ready();
-            platform_configs.push(PlatformConfigStatus {
-                platform_id: info.platform_id,
-                ready,
-                message: if ready {
-                    String::new()
-                } else {
-                    adapter.config_missing_message()
-                },
-            });
+            platform_configs.push(config_status_bounded(adapter));
         }
         Ok(ApiResponse::ok(SettingsOverview {
             settings,
@@ -75,6 +66,107 @@ pub async fn settings_get_all(
     })
     .await
     .map_err(|e| AgError::internal(format!("读取设置失败：{e}")))?
+}
+
+// ============ 平台配置状态缓存（设置页 100 倍加速的关键） ============
+// config_ready 可能读 Windows 凭据管理器，个别环境（杀软/管控/漫游配置）
+// 极慢甚至永久挂起。策略：内存缓存 30s + 后台线程补算 + 400ms 等待预算，
+// 设置页读到的永远是缓存或"检测中"，绝不被 keyring 拖死。
+
+struct ConfigCacheEntry {
+    /// None = 后台仍在检测
+    ready: Option<(bool, String)>,
+    at: std::time::Instant,
+}
+
+fn config_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, ConfigCacheEntry>> {
+    use std::sync::{OnceLock, RwLock};
+    static C: OnceLock<RwLock<std::collections::HashMap<String, ConfigCacheEntry>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+}
+
+/// 凭据/相关设置变化后调用，下次读取重测
+pub fn invalidate_config_cache() {
+    config_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
+fn config_status_bounded(
+    adapter: std::sync::Arc<dyn crate::adapters::PlatformAdapter>,
+) -> PlatformConfigStatus {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let pid = adapter.info().platform_id;
+    {
+        let cache = config_cache().read().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = cache.get(&pid) {
+            match &e.ready {
+                // 30 秒内已出结果：直接用缓存（微秒级）
+                Some((ready, message)) if e.at.elapsed() < Duration::from_secs(30) => {
+                    return PlatformConfigStatus {
+                        platform_id: pid,
+                        ready: *ready,
+                        message: message.clone(),
+                    };
+                }
+                // 后台仍在检测：不再叠加线程
+                None if e.at.elapsed() < Duration::from_secs(60) => {
+                    return PlatformConfigStatus {
+                        platform_id: pid,
+                        ready: false,
+                        message: "配置检测仍在后台进行，稍后重进本页自动更新".to_string(),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let pid2 = pid.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let ready = adapter.config_ready();
+        let message = if ready {
+            String::new()
+        } else {
+            adapter.config_missing_message()
+        };
+        {
+            let mut cache = config_cache().write().unwrap_or_else(|p| p.into_inner());
+            cache.insert(
+                pid2.clone(),
+                ConfigCacheEntry {
+                    ready: Some((ready, message.clone())),
+                    at: Instant::now(),
+                },
+            );
+        }
+        let _ = tx.send((ready, message));
+    });
+    // 标记"检测中"，防止重复起线程
+    {
+        let mut cache = config_cache().write().unwrap_or_else(|p| p.into_inner());
+        cache.entry(pid.clone()).or_insert(ConfigCacheEntry {
+            ready: None,
+            at: Instant::now(),
+        });
+    }
+    match rx.recv_timeout(Duration::from_millis(400)) {
+        Ok((ready, message)) => PlatformConfigStatus {
+            platform_id: pid,
+            ready,
+            message,
+        },
+        Err(_) => PlatformConfigStatus {
+            platform_id: pid,
+            ready: false,
+            message: "配置检测较慢仍在后台进行，稍后重进本页自动更新".to_string(),
+        },
+    }
 }
 
 /// 修改非敏感设置（机密一律走 platform_credential_set）
@@ -152,6 +244,34 @@ pub fn settings_set(
                 }
             }
         }
+        // 悬浮胶囊尺寸 / 显示内容 / 置顶
+        crate::services::SET_BUBBLE_WIDTH => {
+            let n: i32 = value
+                .parse()
+                .map_err(|_| AgError::validation("宽度必须为数字（像素）"))?;
+            if !(100..=400).contains(&n) {
+                return Err(AgError::validation("宽度范围为 100-400 像素"));
+            }
+        }
+        crate::services::SET_BUBBLE_HEIGHT => {
+            let n: i32 = value
+                .parse()
+                .map_err(|_| AgError::validation("高度必须为数字（像素）"))?;
+            if !(28..=120).contains(&n) {
+                return Err(AgError::validation("高度范围为 28-120 像素"));
+            }
+        }
+        crate::services::SET_BUBBLE_CONTENT => {
+            const OPTS: &[&str] = &["balance_pct", "balance", "balance_name", "name_balance_pct"];
+            if !OPTS.contains(&value.as_str()) {
+                return Err(AgError::validation("显示内容取值无效"));
+            }
+        }
+        crate::services::SET_BUBBLE_TOPMOST => {
+            if value != "0" && value != "1" {
+                return Err(AgError::validation("置顶开关取值应为 0 或 1"));
+            }
+        }
         _ => {}
     }
     state.services.db.set_setting(&key, &value)?;
@@ -168,6 +288,10 @@ pub fn settings_set(
     // 余额气泡外观/位置立即生效
     if key.starts_with("bubble.") {
         crate::tray_badge::notify_badge_appearance();
+    }
+    // 平台配置相关设置变化：配置状态缓存失效，下次读取重测
+    if key.starts_with("trae_enterprise.") {
+        invalidate_config_cache();
     }
     // 余额气泡开关立即生效（value 为 "1"/"0"）
     if key == crate::services::SET_TRAY_BADGE {
@@ -272,9 +396,7 @@ pub fn platform_credential_delete(
     Ok(ApiResponse::ok("凭证已删除".to_string()))
 }
 
-// ============ 开机自启动（HKCU Run 注册表） ============
-
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+// ============ 开机自启动（HKCU Run 注册表 API） ============
 
 fn exe_path() -> String {
     std::env::current_exe()
@@ -282,32 +404,77 @@ fn exe_path() -> String {
         .unwrap_or_default()
 }
 
+// —— 开机自启动：直接调注册表 API，绝不启动 reg.exe 子进程 ——
+// 进程创建在杀软/管控环境可达秒级甚至永久挂起（设置页"加载不出来"元凶），
+// Reg* API 直读直写是微秒级，且不占用命令线程。
+const RUN_SUBKEY_W: windows::core::PCWSTR =
+    windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_W: windows::core::PCWSTR = windows::core::w!("Agkehub");
+
+fn autostart_registry_enabled() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut size: u32 = 0;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY_W,
+            RUN_VALUE_W,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+    }
+}
+
+fn autostart_registry_set(exe: &str) -> Result<(), String> {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let mut data: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = data.as_mut_slice();
+    let byte_len = (bytes.len() * 2) as u32;
+    let r = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY_W,
+            RUN_VALUE_W,
+            REG_SZ.0,
+            Some(bytes.as_ptr() as *const core::ffi::c_void),
+            byte_len,
+        )
+    };
+    if r.is_ok() {
+        Ok(())
+    } else {
+        Err(format!("写注册表失败：{r:?}（可能被安全软件拦截）"))
+    }
+}
+
+fn autostart_registry_delete() -> Result<(), String> {
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
+    let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_SUBKEY_W, RUN_VALUE_W) };
+    // 值本不存在也视为成功
+    if r.is_ok() || r.0 == 2 {
+        Ok(())
+    } else {
+        Err(format!("删除注册表项失败：{r:?}"))
+    }
+}
+
 /// 读取开机自启动状态
 #[tauri::command]
 pub fn autostart_get() -> AgResult<crate::models::ApiResponse<bool>> {
-    let out = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub"])
-        .output();
-    let enabled = matches!(out, Ok(o) if o.status.success());
-    Ok(crate::models::ApiResponse::ok(enabled))
+    Ok(crate::models::ApiResponse::ok(autostart_registry_enabled()))
 }
 
 /// 设置开机自启动（写/删 HKCU Run 注册表项）
 #[tauri::command]
 pub fn autostart_set(state: State<'_, AppState>, enabled: bool) -> AgResult<crate::models::ApiResponse<String>> {
     let exe = exe_path();
-    let out = if enabled {
-        std::process::Command::new("reg")
-            .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub", "/t", "REG_SZ", "/d", &exe, "/f"])
-            .output()
+    if enabled {
+        autostart_registry_set(&exe).map_err(AgError::internal)?;
     } else {
-        std::process::Command::new("reg")
-            .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Agkehub", "/f"])
-            .output()
-    };
-    let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
-    if !ok {
-        return Err(AgError::internal("写注册表失败（可能被安全软件拦截）"));
+        autostart_registry_delete().map_err(AgError::internal)?;
     }
     logger::log_event(
         &state.services,

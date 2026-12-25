@@ -2,14 +2,14 @@
 import { onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl as openExternal } from "@tauri-apps/plugin-opener";
-import { pushToast, setUpdateState, updateAvailable } from "../stores/ui";
+import { pushToast, setUpdateState, updateAvailable, appVersion } from "../stores/ui";
 import { onUpdateProgress, updateDownloadAndInstall } from "../api";
 import Modal from "../components/Modal.vue";
 import sponsorQr from "../assets/sponsor-qr.jpg";
 import stickerFuture from "../assets/art/sticker-future.png";
 import stickerWidget from "../assets/art/sticker-widget-girl.jpg";
 
-const APP_VERSION = "2.0.8";
+const APP_VERSION = appVersion;
 const AUTHOR = "ikee002";
 const HOMEPAGE = "https://ikee002.top";
 const REPO = "zk26/AgkeHub";
@@ -75,7 +75,7 @@ async function checkUpdate() {
       };
       updateModal.value = true;
     } else {
-      pushToast("success", `已是最新版本 v${APP_VERSION}`);
+      pushToast("success", `已是最新版本 v${APP_VERSION.value}`);
     }
   } catch (err) {
     const msg = (err as { message?: string })?.message ?? "检查更新失败";

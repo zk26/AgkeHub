@@ -12,8 +12,10 @@ import {
   accountRefreshToken,
   accountReorder,
   accountRevokeToken,
+  accountSetWidgetVisible,
   accountUpdate,
   accountValidate,
+  checkinExecute,
   creditQueryConfigGet,
   creditQueryConfigSet,
   groupCreate,
@@ -629,6 +631,105 @@ async function submitGroup() {
     showError(err, "创建分组失败");
   }
 }
+
+// ============ 批量操作 ============
+const selectedIds = ref<string[]>([]);
+const batchMenuOpen = ref(false);
+const batchBusy = ref(false);
+
+function toggleSelect(id: string) {
+  const i = selectedIds.value.indexOf(id);
+  if (i >= 0) selectedIds.value.splice(i, 1);
+  else selectedIds.value.push(id);
+}
+
+function isSelected(id: string): boolean {
+  return selectedIds.value.includes(id);
+}
+
+function toggleSelectAll() {
+  const ids = filtered.value.map((a) => a.id);
+  selectedIds.value =
+    ids.length > 0 && selectedIds.value.length === ids.length ? [] : ids;
+}
+
+function selectedAccounts(): Account[] {
+  return accounts.value.filter((a) => selectedIds.value.includes(a.id));
+}
+
+async function runBatch(label: string, fn: (a: Account) => Promise<unknown>) {
+  const list = selectedAccounts();
+  if (!list.length) {
+    pushToast("error", "请先勾选要操作的账号");
+    return;
+  }
+  batchBusy.value = true;
+  batchMenuOpen.value = false;
+  let ok = 0;
+  let fail = 0;
+  for (const a of list) {
+    try {
+      await fn(a);
+      ok++;
+    } catch {
+      fail++;
+    }
+  }
+  batchBusy.value = false;
+  pushToast(
+    fail ? "error" : "success",
+    `${label}完成：成功 ${ok} 个${fail ? `，失败 ${fail} 个` : ""}`,
+  );
+  await load();
+}
+
+const batchActions = [
+  { key: "validate", label: "批量校验授权" },
+  { key: "enable", label: "批量启用" },
+  { key: "disable", label: "批量停用" },
+  { key: "checkin", label: "批量签到" },
+  { key: "widget_show", label: "小组件中显示" },
+  { key: "widget_hide", label: "小组件中隐藏" },
+  { key: "delete", label: "批量删除" },
+];
+
+async function onBatchAction(key: string) {
+  switch (key) {
+    case "validate":
+      await runBatch("批量校验", (a) => accountValidate(a.id));
+      break;
+    case "enable":
+      await runBatch("批量启用", (a) =>
+        accountUpdate({ account_id: a.id, enabled: true }),
+      );
+      break;
+    case "disable":
+      await runBatch("批量停用", (a) =>
+        accountUpdate({ account_id: a.id, enabled: false }),
+      );
+      break;
+    case "checkin":
+      await runBatch("批量签到", (a) => checkinExecute(a.id));
+      break;
+    case "widget_show":
+      await runBatch("批量显示", (a) => accountSetWidgetVisible(a.id, true));
+      break;
+    case "widget_hide":
+      await runBatch("批量隐藏", (a) => accountSetWidgetVisible(a.id, false));
+      break;
+    case "delete": {
+      batchMenuOpen.value = false;
+      const ok = await appConfirm(
+        `确定删除选中的 ${selectedIds.value.length} 个账号吗？删除后可在历史记录中查看（如开启保留）。`,
+        "批量删除",
+      );
+      if (ok) await runBatch("批量删除", (a) => accountDelete(a.id, true));
+      break;
+    }
+    default:
+      batchMenuOpen.value = false;
+  }
+}
 </script>
 
 <template>
@@ -652,6 +753,31 @@ async function submitGroup() {
         placeholder="搜索账号名称 / 昵称 / 平台 ID"
         style="width: 260px"
       />
+      <div style="position: relative; margin-left: auto">
+        <button class="btn" :disabled="batchBusy" @click="batchMenuOpen = !batchMenuOpen">
+          {{
+            batchBusy
+              ? "处理中…"
+              : `批量操作${selectedIds.length ? `（${selectedIds.length}）` : ""}`
+          }}
+        </button>
+        <div
+          v-if="batchMenuOpen"
+          class="act-menu"
+          style="right: 0; top: calc(100% + 4px)"
+          @click.stop
+        >
+          <button
+            v-for="b in batchActions"
+            :key="b.key"
+            :class="{ danger: b.key === 'delete' }"
+            :disabled="batchBusy"
+            @click="onBatchAction(b.key)"
+          >
+            {{ b.label }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -664,7 +790,16 @@ async function submitGroup() {
     <table class="table">
       <thead>
         <tr>
-          <th style="width: 26px"><span title="拖动调整账号顺序">⠿</span></th>
+          <th style="width: 46px">
+            <input
+              type="checkbox"
+              style="margin-right: 6px; vertical-align: middle"
+              title="全选/取消当前筛选结果"
+              :checked="filtered.length > 0 && selectedIds.length === filtered.length"
+              @change="toggleSelectAll"
+            />
+            <span title="拖动调整账号顺序">⠿</span>
+          </th>
           <th>账号</th>
           <th>平台</th>
           <th>授权状态</th>
