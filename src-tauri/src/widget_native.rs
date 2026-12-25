@@ -200,6 +200,8 @@ struct WidgetState {
     logo: Option<LogoBitmap>,
     /// 自定义背景图（解码后的 32bpp 预乘位图，AlphaBlend 拉伸铺满）
     bg: Option<LogoBitmap>,
+    /// 背景图设置指纹：设置未变不重复解码 PNG（常驻窗口资源占用极低）
+    bg_fingerprint: u64,
     /// 窗口整体透明度（255 = 不透明）
     alpha: u8,
     /// 自定义字体颜色（覆盖主题 text，派生覆盖 sub）
@@ -211,6 +213,8 @@ struct WidgetState {
     /// AI 工具余额分组滚动偏移
     scroll_e: usize,
     updated: String,
+    /// 数据指纹：reload 后未变化则跳过重绘（常驻窗口资源占用极低）
+    data_fp: u64,
     busy: bool,
     topmost: bool,
     theme: WidgetTheme,
@@ -448,8 +452,9 @@ fn section_ranges(st: &WidgetState) -> (i32, i32, i32, i32) {
     (p_top, p_top + p_h, e_top, e_top + e_h)
 }
 
-/// 从 DB 读取最新快照（微秒级，不触网）；同时同步主题配色
-fn reload(st: &mut WidgetState) {
+/// 从 DB 读取最新快照（微秒级，不触网）；同时同步主题配色。
+/// 返回数据指纹是否变化——未变化时调用方跳过重绘（常驻窗口资源占用极低）
+fn reload(st: &mut WidgetState) -> bool {
     let theme_id = st
         .svc
         .db
@@ -490,19 +495,21 @@ fn reload(st: &mut WidgetState) {
         st.theme.sub = COLORREF((dark(b) << 16) | (dark(g) << 8) | dark(r));
     }
 
-    // 自定义背景图（base64 PNG）
-    st.bg = st
-        .svc
-        .db
-        .get_setting("widget.bg_image")
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| {
+    // 自定义背景图（base64 PNG）：按设置指纹缓存，设置未变不重复解码（省 CPU）
+    let bg_setting = st.svc.db.get_setting("widget.bg_image").unwrap_or_default();
+    let bg_fp = crate::tray_badge::fingerprint(&bg_setting);
+    if bg_fp != st.bg_fingerprint {
+        st.bg_fingerprint = bg_fp;
+        st.bg = if bg_setting.trim().is_empty() {
+            None
+        } else {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD
-                .decode(s.trim())
+                .decode(bg_setting.trim())
                 .ok()
                 .and_then(|bytes| decode_bg_png(&bytes))
-        });
+        };
+    }
 
     let mut platform = Vec::new();
     let mut filter = AccountFilter::default();
@@ -534,7 +541,46 @@ fn reload(st: &mut WidgetState) {
     // 数据行数可能减少，滚动偏移收紧到有效范围
     st.scroll_p = st.scroll_p.min(st.platform.len().saturating_sub(MAX_PLATFORM_ROWS));
     st.scroll_e = st.scroll_e.min(st.external.len().saturating_sub(MAX_EXTERNAL_ROWS));
-    st.updated = chrono::Local::now().format("%H:%M:%S").to_string();
+    // 数据指纹：主题/透明度/置顶/背景图/行数据全部纳入，未变则跳过重绘
+    let th = &st.theme;
+    let mut sig = format!(
+        "{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{}|{}|{}|{}",
+        th.bg.0,
+        th.panel.0,
+        th.accent.0,
+        th.text.0,
+        th.sub.0,
+        th.border.0,
+        th.btn.0,
+        th.light as u8,
+        st.alpha,
+        st.topmost as u8,
+        st.bg_fingerprint
+    );
+    for (n, v, p) in &st.platform {
+        sig.push('|');
+        sig.push_str(n);
+        sig.push(',');
+        sig.push_str(v);
+        sig.push(',');
+        sig.push_str(p);
+    }
+    sig.push('#');
+    for (n, v, u) in &st.external {
+        sig.push('|');
+        sig.push_str(n);
+        sig.push(',');
+        sig.push_str(v);
+        sig.push(',');
+        sig.push_str(u);
+    }
+    let fp = crate::tray_badge::fingerprint(&sig);
+    let changed = fp != st.data_fp;
+    st.data_fp = fp;
+    if changed {
+        st.updated = chrono::Local::now().format("%H:%M:%S").to_string();
+    }
+    changed
 }
 
 pub(crate) fn format_num(v: f64, unit: &str) -> String {
@@ -722,12 +768,14 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         font_small: make_font(dpi, 11, false),
         logo: decode_logo(),
         bg: None,
+        bg_fingerprint: 0,
         alpha: 255,
         text_override: None,
         platform: Vec::new(),
         external: Vec::new(),
         scroll_p: 0,
         scroll_e: 0,
+        data_fp: 0,
         updated: "--:--:--".into(),
         busy: false,
         topmost,
@@ -990,11 +1038,13 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER => {
             if wp.0 == TIMER_RELOAD as usize && !ptr.is_null() {
                 let st = &mut *ptr;
-                reload(st);
-                // 行数可能变化（新增账号/工具），高度跟着走，否则底部会被裁掉
-                resize_to_content(hwnd, st);
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                // 数据指纹未变则跳过重绘/重设透明度：30s tick 只做微秒级 DB 读
+                if reload(st) {
+                    // 行数可能变化（新增账号/工具），高度跟着走，否则底部会被裁掉
+                    resize_to_content(hwnd, st);
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), st.alpha, LWA_ALPHA);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             if wp.0 == TIMER_AUTOREFRESH as usize && !ptr.is_null() {
                 let st = &mut *ptr;

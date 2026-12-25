@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
   accountList,
@@ -18,6 +18,7 @@ import type {
   PlatformSummary,
 } from "../api/types";
 import PlatformLogo from "../components/PlatformLogo.vue";
+import TrendChart from "../components/TrendChart.vue";
 import { showError, checkinTick } from "../stores/ui";
 import { fmtNum } from "../utils/status";
 
@@ -69,9 +70,6 @@ function trendAccountName(accountId: string): string {
   return acc ? acc.account_name : "已删账号";
 }
 
-// 每账号曲线配色（总和线用主题强调色）
-const SERIES_COLORS = ["#3b82f6", "#10b981", "#a855f7", "#f97316", "#06b6d4", "#f43f5e"];
-
 function checkinStatusOf(accountId: string): string | undefined {
   return checkinStatuses.value.find((s) => s.account_id === accountId)?.status;
 }
@@ -89,7 +87,7 @@ function checkinMeta(status: string | undefined): { text: string; cls: string } 
     case "skipped":
       return { text: "已跳过", cls: "badge badge-muted" };
     default:
-      return { text: "查询中…", cls: "badge badge-muted" };
+      return { text: "查询中…", cls: "badge badge-muted badge-loading" };
   }
 }
 
@@ -98,96 +96,22 @@ watch(checkinTick, () => {
   void load();
 });
 
-/** 折线图几何计算：路径、坐标轴刻度、数据点（带悬停提示）
- * 语义：总量线 = 总剩余余额（消耗递减）；各账号线 = 累计消耗（递增）。
- * x 轴以“今天”为中心（右侧留白给未来日期，趋势线随天数向右延伸）。
- */
-const trendChart = computed(() => {
-  const t = trend.value;
-  if (!t || t.days.length === 0) return null;
-  const all: number[] = [];
-  for (const v of t.total) if (v != null) all.push(v);
-  for (const s of t.series) for (const v of s.values) if (v != null) all.push(v);
-  if (all.length === 0) return null;
-
-  const W = 760, H = 250, padL = 56, padR = 14, padT = 16, padB = 30;
-  const yMax = Math.max(...all) * 1.08 || 1;
-  const n = t.days.length;
-  // 当天居中：窗口 [-k, +k] 天，k 至少 4 天未来视野
-  const k = Math.max(n - 1, 4);
-  const x = (i: number) =>
-    padL + ((k + (i - (n - 1))) / (2 * k)) * (W - padL - padR);
-  const y = (v: number) => padT + (1 - v / yMax) * (H - padT - padB);
-  const todayX = x(n - 1);
-
-  const line = (vals: (number | null)[]) => {
-    let d = "";
-    let started = false;
-    vals.forEach((v, i) => {
-      if (v == null) {
-        started = false;
-        return;
-      }
-      d += (started ? " L " : "M ") + x(i).toFixed(1) + " " + y(v).toFixed(1) + " ";
-      started = true;
-    });
-    return d.trim();
-  };
-
-  const dots = (vals: (number | null)[], label: string) =>
-    vals
-      .map((v, i) =>
-        v == null
-          ? null
-          : { cx: x(i), cy: y(v), title: `${label} · ${t.days[i]}：${v.toFixed(2)}` },
-      )
-      .filter(Boolean) as { cx: number; cy: number; title: string }[];
-
-  // 横轴日期标签：覆盖整个窗口（含右侧未来日期），均匀取样；今天加粗高亮
-  const base = t.days[n - 1].split("-").map(Number);
-  const fmtOffset = (off: number) => {
-    const d = new Date(base[0], base[1] - 1, base[2]);
-    d.setDate(d.getDate() + off);
-    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")}`;
-  };
-  const xLabels: { x: number; label: string; isToday: boolean; future: boolean }[] = [];
-  const slots = 2 * k + 1;
-  const step = Math.max(1, Math.ceil(slots / 6));
-  for (let j = 0; j < slots; j += step) {
-    const off = j - k;
-    xLabels.push({ x: padL + (j / (2 * k)) * (W - padL - padR), label: fmtOffset(off), isToday: off === 0, future: off > 0 });
-  }
-  if ((slots - 1) % step !== 0) {
-    xLabels.push({ x: padL + W - padL - padR, label: fmtOffset(k), isToday: false, future: true });
-  }
-  // 保证“今天”标签存在（可能未落在取样点上）
-  if (!xLabels.some((l) => l.isToday)) {
-    xLabels.push({ x: todayX, label: fmtOffset(0), isToday: true, future: false });
-  }
-
-  const yTicks: { y: number; label: string }[] = [];
-  for (let i = 0; i <= 4; i++) {
-    const v = (yMax * i) / 4;
-    yTicks.push({ y: y(v), label: v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toFixed(v % 1 ? 1 : 0) });
-  }
-
-  const series = t.series.map((s, idx) => ({
+/** 趋势图系列数据（ECharts：图例带头像，点击名字/头像只看该线） */
+const trendSeries = computed(() =>
+  (trend.value?.series ?? []).map((s) => ({
+    accountId: s.account_id,
+    platformId: s.platform_id,
     name: trendAccountName(s.account_id),
-    color: SERIES_COLORS[idx % SERIES_COLORS.length],
-    d: line(s.values),
-    dots: dots(s.values, `${trendAccountName(s.account_id)} 消耗`),
-  }));
+    values: s.values,
+  })),
+);
 
-  return {
-    W,
-    H,
-    yTicks,
-    xLabels,
-    todayX,
-    totalD: line(t.total),
-    totalDots: dots(t.total, "总剩余"),
-    series,
-  };
+/** 趋势图是否有可信数据点 */
+const hasTrendData = computed(() => {
+  const t = trend.value;
+  if (!t || t.days.length === 0) return false;
+  if (t.total.some((v) => v != null)) return true;
+  return t.series.some((s) => s.values.some((v) => v != null));
 });
 
 const authorizedCount = computed(
@@ -241,37 +165,51 @@ async function load() {
   }
 }
 
-// ============ 趋势图悬浮提示 ============
-const chartBox = ref<HTMLDivElement | null>(null);
-const trendHover = ref<{ x: number; y: number; title: string } | null>(null);
+// ============ 主页自动查询（设置 app.home_refresh_secs，0 = 关闭） ============
+const homeRefreshSecs = ref(0);
+const autoQueryOn = ref(false);
+const queryStopped = ref(false);
+let homeTimer: ReturnType<typeof setInterval> | null = null;
 
-function showTrendTip(p: { title: string; cx: number; cy: number }, e: MouseEvent) {
-  const box = chartBox.value?.getBoundingClientRect();
-  const svgEl = (e.currentTarget as SVGCircleElement).ownerSVGElement;
-  if (!box || !svgEl) return;
-  // preserveAspectRatio="none"：x/y 各自按 viewBox 拉伸比例换算
-  const vb = svgEl.viewBox.baseVal;
-  const sx = vb.width ? box.width / vb.width : 1;
-  const sy = vb.height ? box.height / vb.height : 1;
-  // 悬浮框限制在图内（宽约 130px）
-  const x = Math.min(p.cx * sx + 12, box.width - 140);
-  const y = Math.max(p.cy * sy - 14, 4);
-  trendHover.value = { x, y, title: p.title };
+function stopAutoQuery() {
+  if (homeTimer != null) {
+    clearInterval(homeTimer);
+    homeTimer = null;
+  }
 }
 
-onMounted(async () => {  void load();
+function startAutoQuery() {
+  stopAutoQuery();
+  if (homeRefreshSecs.value > 0 && !queryStopped.value) {
+    homeTimer = setInterval(load, homeRefreshSecs.value * 1000);
+  }
+}
+
+/** 设置了自动查询时显示「停止查询」；点击暂停/恢复 */
+function toggleAutoQuery() {
+  queryStopped.value = !queryStopped.value;
+  if (queryStopped.value) stopAutoQuery();
+  else startAutoQuery();
+}
+
+onMounted(async () => {
+  void load();
   // 主页自动刷新：app.home_refresh_secs（0 = 关闭）
   try {
     const res = await invoke<{ success: boolean; data: { settings: [string, string][] } }>("settings_get_all");
     const found = res.data.settings.find(([k]) => k === "app.home_refresh_secs");
-    const secs = Number(found?.[1] ?? "0");
-    if (secs > 0) {
-      setInterval(load, secs * 1000);
+    homeRefreshSecs.value = Number(found?.[1] ?? "0");
+    if (homeRefreshSecs.value > 0) {
+      autoQueryOn.value = true;
+      startAutoQuery();
     }
   } catch {
     /* 读取失败则不启用自动刷新 */
   }
 });
+
+// 页面卸载清理定时器，杜绝泄漏（资源占用压到极低）
+onUnmounted(stopAutoQuery);
 </script>
 
 <style scoped>
@@ -317,42 +255,6 @@ onMounted(async () => {  void load();
   transform: translateY(-2px);
   border-color: var(--accent-line);
 }
-.trend-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-/* 趋势图容器：悬浮提示的定位基准；SVG 与图例不撑出横向滚动 */
-.chart-box {
-  position: relative;
-  overflow-x: hidden;
-}
-.trend-tip {
-  position: absolute;
-  z-index: 5;
-  padding: 5px 9px;
-  border-radius: 7px;
-  background: var(--panel, rgba(0, 0, 0, 0.75));
-  color: var(--text-1);
-  font-size: 12px;
-  white-space: nowrap;
-  pointer-events: none;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
-  border: 1px solid var(--border);
-}
-.trend-tick {
-  font-size: 10px;
-  fill: var(--text-2);
-}
-.trend-legend {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-  max-height: 58px;
-  overflow-y: auto;
-}
 /* 面板内容最多显示 4 条，其余内部滚动 */
 .scroll-area {
   max-height: 176px;
@@ -371,18 +273,32 @@ onMounted(async () => {  void load();
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-2);
+/* 「查询中…」徽章：圆点脉冲 + 轻微明暗浮动，表示后台正在查询 */
+.badge-loading {
+  animation: badge-breathe 1.2s ease-in-out infinite;
 }
-.legend-line {
-  width: 14px;
-  height: 3px;
-  border-radius: 2px;
-  display: inline-block;
+.badge-loading .dot {
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+@keyframes badge-breathe {
+  0%,
+  100% {
+    opacity: 0.62;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes dot-pulse {
+  0%,
+  100% {
+    transform: scale(0.72);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
 }
 .checkin-list {
   display: flex;
@@ -543,9 +459,20 @@ onMounted(async () => {  void load();
       <div class="panel">
         <div class="panel-title">
           <span>今日签到</span>
-          <button class="btn btn-sm" style="margin-left: auto" @click="$router.push('/checkin')">
-            签到中心
-          </button>
+          <span style="margin-left: auto; display: inline-flex; gap: 8px">
+            <button
+              v-if="autoQueryOn"
+              class="btn btn-sm"
+              :class="queryStopped ? 'btn-primary' : ''"
+              :title="queryStopped ? '恢复自动查询' : '暂停自动查询'"
+              @click="toggleAutoQuery"
+            >
+              {{ queryStopped ? "恢复查询" : "停止查询" }}
+            </button>
+            <button class="btn btn-sm" @click="$router.push('/checkin')">
+              签到中心
+            </button>
+          </span>
         </div>
         <div v-if="accounts.length === 0" class="empty" style="padding: 28px 0">
           <div class="empty-icon">✓</div>
@@ -566,104 +493,17 @@ onMounted(async () => {  void load();
       </div>
     </div>
 
-    <!-- 积分趋势（折线图） -->
+    <!-- 积分趋势（ECharts 折线图） -->
     <div class="panel" style="margin-top: 16px">
       <div class="panel-title">
         <span>积分趋势</span>
         <span class="muted" style="margin-left: auto">近 14 天 · 当天居中 · 总剩余递减 / 消耗递增 · {{ stats?.unit ?? "credits" }}</span>
       </div>
-      <div v-if="!trendChart" class="empty" style="padding: 24px 0">
+      <div v-if="!hasTrendData" class="empty" style="padding: 24px 0">
         <div class="empty-icon">↗</div>
         趋势数据积累中：每天刷新积分后会自动生成曲线
       </div>
-      <template v-else>
-        <div ref="chartBox" class="chart-box">
-        <div class="trend-legend">
-          <span class="legend-item">
-            <i class="legend-line" style="background: var(--accent)" />
-            总剩余（递减）
-          </span>
-          <span v-for="s in trendChart.series" :key="s.name" class="legend-item">
-            <i class="legend-line" :style="{ background: s.color }" />
-            {{ s.name }} 消耗
-          </span>
-        </div>
-        <svg
-          :viewBox="`0 0 ${trendChart.W} ${trendChart.H}`"
-          class="trend-svg"
-          preserveAspectRatio="none"
-        >
-          <!-- 网格线与纵轴 -->
-          <g v-for="tick in trendChart.yTicks" :key="tick.y">
-            <line
-              :x1="56" :x2="trendChart.W - 14" :y1="tick.y" :y2="tick.y"
-              stroke="var(--border)" stroke-width="1" stroke-dasharray="3 4"
-            />
-            <text :x="48" :y="tick.y + 4" text-anchor="end" class="trend-tick">
-              {{ tick.label }}
-            </text>
-          </g>
-          <!-- 当天参考线（x 轴以今天为中心） -->
-          <line
-            :x1="trendChart.todayX" :x2="trendChart.todayX"
-            :y1="16" :y2="trendChart.H - 30"
-            stroke="var(--accent)" stroke-width="1" stroke-dasharray="4 4" opacity="0.4"
-          />
-          <!-- 横轴日期 -->
-          <text
-            v-for="lb in trendChart.xLabels" :key="'x' + lb.x"
-            :x="lb.x" :y="trendChart.H - 8" text-anchor="middle" class="trend-tick"
-            :style="lb.isToday ? 'fill: var(--accent); font-weight: 700' : lb.future ? 'opacity: 0.45' : ''"
-          >
-            {{ lb.isToday ? `今天 ${lb.label}` : lb.label }}
-          </text>
-          <!-- 每账号曲线 -->
-          <path
-            v-for="s in trendChart.series" :key="'p' + s.name"
-            :d="s.d" fill="none" :stroke="s.color" stroke-width="1.6"
-            stroke-linecap="round" stroke-linejoin="round" opacity="0.85"
-          />
-          <template v-for="s in trendChart.series" :key="'g' + s.name">
-            <circle
-              v-for="(p, i) in s.dots" :key="'sh' + i"
-              :cx="p.cx" :cy="p.cy" r="10" fill="transparent"
-              style="pointer-events: all"
-              @mouseenter="showTrendTip(p, $event)"
-              @mouseleave="trendHover = null"
-            />
-            <circle
-              v-for="(p, i) in s.dots" :key="'sd' + i"
-              :cx="p.cx" :cy="p.cy" r="2.6" :fill="s.color"
-              @mouseenter="showTrendTip(p, $event)"
-              @mouseleave="trendHover = null"
-            />
-          </template>
-          <!-- 总和曲线（强调色，置顶） -->
-          <path
-            :d="trendChart.totalD" fill="none" stroke="var(--accent)" stroke-width="2.6"
-            stroke-linecap="round" stroke-linejoin="round"
-          />
-          <template v-for="(p, i) in trendChart.totalDots" :key="'tg' + i">
-            <circle :cx="p.cx" :cy="p.cy" r="10" fill="transparent" style="pointer-events: all"
-              @mouseenter="showTrendTip(p, $event)"
-              @mouseleave="trendHover = null"
-            />
-            <circle :cx="p.cx" :cy="p.cy" r="3.4" fill="var(--accent)"
-              @mouseenter="showTrendTip(p, $event)"
-              @mouseleave="trendHover = null"
-            />
-          </template>
-        </svg>
-        <!-- 趋势悬浮提示（div 实现比 SVG title 可靠） -->
-        <div
-          v-if="trendHover"
-          class="trend-tip"
-          :style="{ left: trendHover.x + 'px', top: trendHover.y + 'px' }"
-        >
-          {{ trendHover.title }}
-        </div>
-        </div>
-      </template>
+      <TrendChart v-else :days="trend!.days" :total="trend!.total" :series="trendSeries" />
     </div>
   </template>
 </template>

@@ -22,7 +22,7 @@ export const THEMES: ThemeDef[] = [
 ];
 
 const STORAGE_KEY = "agkehub.theme";
-const theme = ref<string>(localStorage.getItem(STORAGE_KEY) || "cute");
+export const theme = ref<string>(localStorage.getItem(STORAGE_KEY) || "cute");
 
 // 一次性清理：旧版「外观自定义」残留（背景图/自定义色/透明度），已移除该功能
 localStorage.removeItem("agkehub.appearance");

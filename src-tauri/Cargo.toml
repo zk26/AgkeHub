@@ -62,5 +62,7 @@ tempfile = "3"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# 必须保留 unwind：tray_badge/widget_native 的 catch_unwind 靠它兜底，
+# panic = "abort" 会让任何残余 panic 直接 abort 进程（悬浮胶囊闪退根因）
+panic = "unwind"
 strip = true

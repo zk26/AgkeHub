@@ -105,6 +105,8 @@ struct BadgeState {
     logo: Option<LogoBitmap>,
     bg: Option<LogoBitmap>,
     bg_fingerprint: u64,
+    /// 数据指纹：reload 后未变化则跳过重绘（常驻窗口资源占用极低）
+    data_fp: u64,
     alpha: u8,
     rows: Vec<BadgeRow>,
     active_id: String,
@@ -138,7 +140,8 @@ impl BadgeState {
 
 /// 从 DB 单查询快照加载账号 + 余额；同时做活跃账号对比检测。
 /// 只在气泡/面板重载时运行，避免逐账号查询阻塞窗口消息循环。
-fn reload(st: &mut BadgeState) {
+/// 返回数据指纹是否变化——未变化时调用方跳过重绘（常驻窗口资源占用极低）。
+fn reload(st: &mut BadgeState) -> bool {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let accounts = st.svc.db.badge_accounts(&today).unwrap_or_default();
     let mut rows = Vec::with_capacity(accounts.len());
@@ -171,16 +174,46 @@ fn reload(st: &mut BadgeState) {
         .filter(|id| rows.iter().any(|r| r.id == *id))
         .or_else(|| rows.first().map(|r| r.id.clone()))
         .unwrap_or_default();
-    st.active_id = active;
-    st.rows = rows;
-    st.updated = st
+    let updated = st
         .svc
         .db
         .get_setting(REFRESHED_KEY)
         .unwrap_or_else(|| "--:--".to_string());
+    // 数据指纹（行数据 + 活跃账号 + 刷新时间），未变则跳过 GDI 重绘
+    let mut sig = String::with_capacity(256);
+    sig.push_str(&active);
+    sig.push('|');
+    sig.push_str(&updated);
+    for r in &rows {
+        sig.push('|');
+        sig.push_str(&r.id);
+        sig.push(',');
+        sig.push_str(&r.name);
+        sig.push(',');
+        sig.push_str(&r.platform_id);
+        sig.push(',');
+        sig.push_str(&r.available.map(|v| v.to_bits().to_string()).unwrap_or_default());
+        sig.push(',');
+        sig.push_str(&r.total.map(|v| v.to_bits().to_string()).unwrap_or_default());
+        sig.push(',');
+        sig.push_str(&r.unit);
+        sig.push(',');
+        sig.push_str(match r.checked {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        });
+    }
+    let fp = fingerprint(&sig);
+    let changed = fp != st.data_fp;
+    st.data_fp = fp;
+    st.active_id = active;
+    st.rows = rows;
+    st.updated = updated;
+    changed
 }
 
-fn fingerprint(s: &str) -> u64 {
+pub(crate) fn fingerprint(s: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for b in s.bytes() {
         h ^= b as u64;
@@ -486,6 +519,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         logo: decode_logo(),
         bg: None,
         bg_fingerprint: 0,
+        data_fp: 0,
         alpha: 255,
         rows: Vec::new(),
         active_id: String::new(),
@@ -684,8 +718,10 @@ unsafe fn badge_wndproc_inner(
         WM_TIMER => match wp.0 {
             t if t == TIMER_RELOAD as usize => {
                 if !ptr.is_null() {
-                    reload(&mut *ptr);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    // 数据指纹未变则跳过重绘：30s tick 只做微秒级 DB 读，GDI 重绘归零
+                    if reload(&mut *ptr) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
                 LRESULT(0)
             }
