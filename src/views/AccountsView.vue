@@ -719,10 +719,12 @@ async function onBatchAction(key: string) {
       break;
     case "delete": {
       batchMenuOpen.value = false;
-      const ok = await appConfirm(
-        `确定删除选中的 ${selectedIds.value.length} 个账号吗？删除后可在历史记录中查看（如开启保留）。`,
-        "批量删除",
-      );
+      const ok = await appConfirm({
+        title: "批量删除",
+        message: `确定删除选中的 ${selectedIds.value.length} 个账号吗？删除后可在历史记录中查看（如开启保留）。`,
+        confirmText: "删除",
+        danger: true,
+      });
       if (ok) await runBatch("批量删除", (a) => accountDelete(a.id, true));
       break;
     }
@@ -815,11 +817,15 @@ async function onBatchAction(key: string) {
           :data-acc-id="a.id"
           :class="{ 'row-dragging': dragFromId === a.id, 'row-dragover': dragOverId === a.id && dragFromId && dragFromId !== a.id }"
         >
-          <td
-            class="drag-cell"
-            title="拖动调整账号顺序（需清空筛选）"
-            @pointerdown="onHandlePointerDown($event, a.id)"
-          >⠿</td>
+          <td class="drag-cell" title="勾选后可批量操作；拖动 ⠿ 调整顺序（需清空筛选）">
+            <input
+              type="checkbox"
+              style="margin-right: 4px; vertical-align: middle"
+              :checked="isSelected(a.id)"
+              @change="toggleSelect(a.id)"
+            />
+            <span style="cursor: grab" @pointerdown="onHandlePointerDown($event, a.id)">⠿</span>
+          </td>
           <td>
             <div style="display: flex; align-items: center; gap: 10px">
               <PlatformLogo :platform-id="a.platform_id" :name="platformName(a.platform_id)" :size="34" />

@@ -90,6 +90,9 @@ impl TraeAdapter {
         }
         h.push(("x-device-brand".to_string(), "Agkehub".to_string()));
         h.push(("x-device-type".to_string(), "desktop".to_string()));
+        // 开源社区实证：官网签到接口校验来源域，缺失可能被风控拦截
+        h.push(("Origin".to_string(), "https://www.trae.cn/".to_string()));
+        h.push(("Referer".to_string(), "https://www.trae.cn/".to_string()));
         if let Some(uid) = bundle
             .open_id
             .clone()
@@ -141,24 +144,11 @@ impl TraeAdapter {
         digits
     }
 
-    /// POST 并解析 HTTP 200 的 JSON（body code 表达业务状态）
-    async fn session_post(
-        &self,
-        account_id: &str,
-        path: &str,
-        bundle: &TokenBundle,
-        body: &Value,
-    ) -> AgResult<Value> {
-        self.session_post_headers(account_id, path, bundle, body, Self::session_headers(bundle))
-            .await
-    }
-
     /// 指定请求头的 POST（签到链路使用账号专属设备号）
     async fn session_post_headers(
         &self,
         account_id: &str,
         path: &str,
-        bundle: &TokenBundle,
         body: &Value,
         headers: Vec<(String, String)>,
     ) -> AgResult<Value> {
@@ -211,6 +201,13 @@ impl TraeAdapter {
                 "TRAE 返回 9004：缺少有效设备号，请重新从桌面端导入凭据或补填设备号",
             )),
             1001 => Err(AgError::new(ErrorCode::AuthExpired, "TRAE 登录态已失效，请重新导入或粘贴 Token")),
+            // 4014 = Cloud-IDE-JWT 过期/被撤销（"not able to authenticate you"）。
+            // 调用方会先尝试 RefreshToken 轮换续期后重试，仍失败才抛到这里。
+            4014 => Err(AgError::new(
+                ErrorCode::AuthExpired,
+                "TRAE 返回 4014：登录态已失效（Token 过期或被撤销），自动续期未成功。\
+                 请重新从 TRAE 桌面端导入凭据（可带 RefreshToken 实现自动续期）或粘贴新 Token",
+            )),
             401 | 403 => Err(AgError::new(
                 ErrorCode::AuthExpired,
                 format!("TRAE 鉴权失败（{code}）：{msg}"),
@@ -250,7 +247,6 @@ impl TraeAdapter {
             .send()
             .await
             .map_err(|e| AgError::from(e).with_platform("trae"))?;
-        let resp = http::ensure_ok(&self.services, resp, "trae").await?;
         let resp = http::ensure_ok(&self.services, resp, "trae").await?;
         let v: Value = resp
             .json()
@@ -306,6 +302,89 @@ impl TraeAdapter {
         new_bundle.open_id = user_id;
         new_bundle.extra = bundle.extra.clone();
         Ok(new_bundle)
+    }
+
+    /// 组装请求头：use_sign=true 用签到专属设备号，false 用会话设备号
+    fn build_headers(bundle: &TokenBundle, account_id: &str, use_sign: bool) -> Vec<(String, String)> {
+        if use_sign {
+            Self::sign_headers(bundle, account_id)
+        } else {
+            Self::session_headers(bundle)
+        }
+    }
+
+    /// POST + Token 失效自动续期重试（开源社区标准做法）：
+    /// 4014/1001 等登录态失效 → 用 RefreshToken 轮换续期（写回凭证库）→ 重试一次。
+    /// 返回响应与（可能已轮换的）最新 bundle，供后续请求复用新 Token。
+    async fn post_with_token_refresh(
+        &self,
+        account_id: &str,
+        path: &str,
+        bundle: &TokenBundle,
+        body: &Value,
+        use_sign: bool,
+    ) -> AgResult<(Value, TokenBundle)> {
+        let headers = Self::build_headers(bundle, account_id, use_sign);
+        match self
+            .session_post_headers(account_id, path, body, headers)
+            .await
+        {
+            Ok(v) => Ok((v, bundle.clone())),
+            Err(first_err) if first_err.code == ErrorCode::AuthExpired => {
+                let has_refresh = bundle
+                    .refresh_token
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_refresh {
+                    return Err(AgError::new(
+                        ErrorCode::AuthExpired,
+                        "TRAE 登录态已失效，且该账号未保存 RefreshToken，无法自动续期。\
+                         请重新从 TRAE 桌面端导入凭据（推荐，可带 RefreshToken 实现自动续期）或粘贴新 Token",
+                    )
+                    .with_platform("trae")
+                    .with_account(account_id));
+                }
+                logger::log_event(
+                    &self.services,
+                    "warn",
+                    "auth",
+                    &format!("TRAE 登录态失效（{}），尝试 RefreshToken 自动续期", first_err.message),
+                    Some("trae"),
+                    Some(account_id),
+                );
+                let new_bundle = match self.rotate_token(bundle).await {
+                    Ok(b) => b,
+                    Err(re) => {
+                        logger::log_event(
+                            &self.services,
+                            "warn",
+                            "auth",
+                            &format!("TRAE Token 自动续期失败：{}", re.message),
+                            Some("trae"),
+                            Some(account_id),
+                        );
+                        return Err(first_err);
+                    }
+                };
+                self.save_token(account_id, &new_bundle)?;
+                let headers = Self::build_headers(&new_bundle, account_id, use_sign);
+                let v = self
+                    .session_post_headers(account_id, path, body, headers)
+                    .await?;
+                self.set_account_auth_status(account_id, AuthStatus::Authorized)?;
+                logger::log_event(
+                    &self.services,
+                    "info",
+                    "auth",
+                    "TRAE Token 自动续期成功（RefreshToken 已轮换写回）",
+                    Some("trae"),
+                    Some(account_id),
+                );
+                Ok((v, new_bundle))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -487,8 +566,14 @@ impl PlatformAdapter for TraeAdapter {
     async fn get_credit_balance(&self, account_id: &str) -> AgResult<CreditInfo> {
         let bundle = self.load_token(account_id)?;
         self.device_missing(&bundle)?;
-        let resp = self
-            .session_post(account_id, "/trae/api/v2/pay/user_current_entitlement_list", &bundle, &serde_json::json!({}))
+        let (resp, _bundle) = self
+            .post_with_token_refresh(
+                account_id,
+                "/trae/api/v2/pay/user_current_entitlement_list",
+                &bundle,
+                &serde_json::json!({}),
+                false,
+            )
             .await?;
         let usage = resp.get("usage_summary").cloned().unwrap_or(Value::Null);
         let total = usage
@@ -543,15 +628,15 @@ impl PlatformAdapter for TraeAdapter {
 
     async fn execute_checkin(&self, account_id: &str) -> AgResult<CheckinRecord> {
         let bundle = self.load_token(account_id)?;
-        // 签到用账号专属 15 位派生设备号（同设备多账号互不冲突）
-        let headers = Self::sign_headers(&bundle, account_id);
-        let resp = self
-            .session_post_headers(
+        // 签到用账号专属 15 位派生设备号（同设备多账号互不冲突）；
+        // Token 失效（4014）自动 RefreshToken 续期后重试一次
+        let (resp, bundle) = self
+            .post_with_token_refresh(
                 account_id,
                 "/trae/api/v2/ug/checkin_credits/claim",
                 &bundle,
-                &serde_json::json!({}),
-                headers.clone(),
+                &serde_json::json!({ "req_source": 1 }),
+                true,
             )
             .await?;
         let code = resp.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
@@ -564,9 +649,7 @@ impl PlatformAdapter for TraeAdapter {
         let (status, reward) = if code == 0 {
             ("success", reward_amount.map(|a| a.to_string()))
         } else {
-            let state = self
-                .fetch_checkin_state_headers(account_id, &bundle, headers)
-                .await?;
+            let state = self.fetch_checkin_state(account_id, &bundle).await?;
             if state.checked_in {
                 ("success", Some("当日已签到（平台幂等）".to_string()))
             } else {
@@ -612,26 +695,16 @@ struct TraeCheckinState {
 }
 
 impl TraeAdapter {
+    /// 查询签到状态。状态查询与签到使用同一账号专属设备号，状态才对应得上；
+    /// Token 失效（4014）自动 RefreshToken 续期后重试一次
     async fn fetch_checkin_state(&self, account_id: &str, bundle: &TokenBundle) -> AgResult<TraeCheckinState> {
-        // 状态查询与签到使用同一账号专属设备号，状态才对应得上
-        let headers = Self::sign_headers(bundle, account_id);
-        self.fetch_checkin_state_headers(account_id, bundle, headers)
-            .await
-    }
-
-    async fn fetch_checkin_state_headers(
-        &self,
-        account_id: &str,
-        bundle: &TokenBundle,
-        headers: Vec<(String, String)>,
-    ) -> AgResult<TraeCheckinState> {
-        let resp = self
-            .session_post_headers(
+        let (resp, _bundle) = self
+            .post_with_token_refresh(
                 account_id,
                 "/trae/api/v2/ug/checkin_credits/status",
                 bundle,
-                &serde_json::json!({}),
-                headers,
+                &serde_json::json!({ "req_source": 1 }),
+                true,
             )
             .await?;
         Ok(TraeCheckinState {

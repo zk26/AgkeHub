@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, HTCAPTION, IDC_ARROW, IDC_HAND, LWA_ALPHA,
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -56,6 +56,8 @@ const ACTIVE_KEY: &str = "tray_badge.active_account";
 const REFRESHED_KEY: &str = "tray_badge.last_refresh";
 /// 上次强制刷新的 unix 时间戳（间隔判断用）
 const REFRESHED_AT_KEY: &str = "tray_badge.last_refresh_at";
+/// 面板账号列表可见行数（超出部分滚轮滚动）
+const PANEL_LIST_MAX_ROWS: usize = 4;
 const POSITION_KEY: &str = "bubble.position";
 const BG_IMAGE_KEY: &str = "bubble.bg_image";
 const OPACITY_KEY: &str = "bubble.opacity";
@@ -118,6 +120,8 @@ struct BadgeState {
     btn_refresh: RECT,
     btn_detail: RECT,
     busy: bool,
+    /// 面板账号列表滚动偏移（行数）
+    list_scroll: usize,
 }
 
 impl Drop for BadgeState {
@@ -576,6 +580,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         btn_refresh: Default::default(),
         btn_detail: Default::default(),
         busy: false,
+        list_scroll: 0,
     });
 
     // 默认位置：主屏工作区底部上方，避开任务栏与时钟
@@ -673,13 +678,14 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
     PANEL_HWND.store(0, Ordering::Relaxed);
 }
 
-/// 强制刷新一轮积分（复用批量链路），完成后通知重载；同时记录刷新时间
-unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) {
+/// 强制刷新一轮积分（复用批量链路），完成后通知重载；同时记录刷新时间。
+/// 返回是否实际启动（已有刷新在途时返回 false，调用方勿置 busy）
+unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) -> bool {
     if REFRESH_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return;
+        return false;
     }
     tauri::async_runtime::spawn(async move {
         badge_log("积分刷新开始");
@@ -702,6 +708,7 @@ unsafe fn spawn_refresh(app: AppHandle, badge_hwnd: isize) {
         );
         REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 // ============ 徽章窗口过程 ============
@@ -824,6 +831,8 @@ unsafe fn badge_wndproc_inner(
         },
         WM_BADGE_RELOAD => {
             if !ptr.is_null() {
+                // 刷新完成：复位按钮忙态
+                (*ptr).busy = false;
                 reload(&mut *ptr);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 let panel = PANEL_HWND.load(Ordering::Relaxed);
@@ -963,6 +972,27 @@ unsafe fn panel_wndproc_inner(
             SetCursor(Some(LoadCursorW(None, IDC_HAND).unwrap_or_default()));
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            // 账号多于可见行时滚轮滚动列表
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
+                if delta != 0 {
+                    let max_off = st.rows.len().saturating_sub(PANEL_LIST_MAX_ROWS);
+                    if max_off > 0 {
+                        let rows = (delta.unsigned_abs() as isize / 120).max(1);
+                        let step = if delta > 0 { -rows } else { rows };
+                        let new_scroll = (st.list_scroll as isize + step)
+                            .clamp(0, max_off as isize) as usize;
+                        if new_scroll != st.list_scroll {
+                            st.list_scroll = new_scroll;
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
@@ -985,15 +1015,16 @@ unsafe fn panel_wndproc_inner(
                         return LRESULT(0);
                     }
                 }
-                // 刷新按钮
+                // 刷新按钮（实际启动才显示忙态，避免已有刷新在途时按钮卡死）
                 if cp.x >= st.btn_refresh.left && cp.x <= st.btn_refresh.right
                     && cp.y >= st.btn_refresh.top && cp.y <= st.btn_refresh.bottom
                 {
-                    st.busy = true;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
                     let app = st.app.clone();
                     let badge = BADGE_HWND.load(Ordering::Relaxed);
-                    spawn_refresh(app, badge);
+                    if spawn_refresh(app, badge) {
+                        st.busy = true;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     return LRESULT(0);
                 }
                 // 查看详情
@@ -1396,12 +1427,15 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         cy += card_h + gap;
     }
 
-    // ============ 账号列表 ============
+    // ============ 账号列表（滚轮滚动） ============
     let list_top = cy + scale(2, dpi);
     let list_head = scale(30, dpi);
     let row_h = scale(34, dpi);
-    let max_rows = 4usize;
+    let max_rows = PANEL_LIST_MAX_ROWS;
     let shown = st.rows.len().min(max_rows);
+    // 滚动偏移钳制（账号变少后防止越界）
+    let max_off = st.rows.len().saturating_sub(max_rows);
+    let start = st.list_scroll.min(max_off);
     let list_h = list_head + shown as i32 * (row_h + scale(2, dpi)) + scale(10, dpi);
     let lr = RECT { left: pad, top: list_top, right: w - pad, bottom: list_top + list_h };
     round_fill(hdc, &lr, scale(10, dpi), th.panel, th.border);
@@ -1415,7 +1449,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
 
     st.row_rects.clear();
     let mut ry = lr.top + list_head;
-    for r in st.rows.iter().take(shown) {
+    for r in st.rows.iter().skip(start).take(shown) {
         let rr = RECT {
             left: lr.left + scale(8, dpi),
             top: ry,
@@ -1463,14 +1497,41 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         st.row_rects.push((r.id.clone(), rr));
         ry += row_h + scale(2, dpi);
     }
-    if st.rows.len() > max_rows {
+    if max_off > 0 {
+        // 底部滚动提示
+        let below = st.rows.len().saturating_sub(start + shown);
+        let hint = if below > 0 {
+            format!("▼ 还有 {} 个，滚轮滚动查看", below)
+        } else {
+            "▲ 已到底部，滚轮上翻".to_string()
+        };
         let mut mr = RECT {
             left: lr.left + scale(12, dpi),
             top: ry,
             right: lr.right - scale(12, dpi),
             bottom: lr.bottom - scale(4, dpi),
         };
-        text(hdc, &format!("…还有 {} 个", st.rows.len() - max_rows), &mut mr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &hint, &mut mr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // 右侧细滚动条（滑块按可见比例定位）
+        let sb_w = scale(3, dpi);
+        let sb_x = lr.right - scale(9, dpi);
+        let track_top = lr.top + list_head;
+        let track_bottom = ry;
+        fill(
+            hdc,
+            &RECT { left: sb_x, top: track_top, right: sb_x + sb_w, bottom: track_bottom },
+            COLORREF(0x3A3448),
+        );
+        let total = st.rows.len().max(1);
+        let track_h = track_bottom - track_top;
+        let thumb_h = (track_h * shown as i32 / total as i32).max(scale(12, dpi));
+        let thumb_range = (track_h - thumb_h).max(0);
+        let thumb_y = track_top + if max_off > 0 { thumb_range * start as i32 / max_off as i32 } else { 0 };
+        fill(
+            hdc,
+            &RECT { left: sb_x, top: thumb_y, right: sb_x + sb_w, bottom: thumb_y + thumb_h },
+            th.accent,
+        );
     }
 
     // ============ 底部：上次刷新 + 查看详情 ============

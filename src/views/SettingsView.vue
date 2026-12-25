@@ -342,7 +342,6 @@ async function openDataDir() {
     <span class="muted" style="font-size: 12px">设置读取未完成：{{ loadError }}</span>
     <button class="btn btn-sm" style="margin-left: auto" @click="load">重试</button>
   </div>
-  <template>
     <!-- 主题选择 -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">主题选择</div>
@@ -785,7 +784,6 @@ async function openDataDir() {
         · 迁移到新电脑：复制数据文件夹 + 导出凭证管理器中的 Agkehub 条目即可。
       </p>
     </div>
-  </template>
 </template>
 
 <style scoped>
