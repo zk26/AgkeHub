@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agkehub"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "aes",
  "aes-gcm",
