@@ -82,6 +82,23 @@ fn dark_theme() -> WidgetTheme {
     }
 }
 
+/// 主题 + 用户自定义字体色覆盖（派生次要色）
+fn themed(st: &BadgeState) -> WidgetTheme {
+    let mut th = dark_theme();
+    if let Some(c) = st.text_override {
+        let (r, g, b) = (c.0 & 0xFF, (c.0 >> 8) & 0xFF, (c.0 >> 16) & 0xFF);
+        let dark = |x: u32| (x * 55 / 100) as u32;
+        th.text = c;
+        th.sub = COLORREF((dark(b) << 16) | (dark(g) << 8) | dark(r));
+    }
+    th
+}
+
+/// 卡片填充（自定义颜色 + 不透明度）
+fn badge_card_fill(th: &WidgetTheme, st: &BadgeState) -> COLORREF {
+    crate::widget_native::card_fill(th, st.card_color, st.card_alpha)
+}
+
 /// 面板进度条青色（图三）
 const CYAN: COLORREF = COLORREF(0x30D8F0);
 
@@ -122,6 +139,10 @@ struct BadgeState {
     busy: bool,
     /// 面板账号列表滚动偏移（行数）
     list_scroll: usize,
+    /// 字体色覆盖（bubble.text_color）与卡片颜色/不透明度（bubble.card_*）
+    text_override: Option<COLORREF>,
+    card_color: Option<COLORREF>,
+    card_alpha: u8,
 }
 
 impl Drop for BadgeState {
@@ -249,6 +270,24 @@ unsafe fn reload_appearance(st: &mut BadgeState, badge: HWND, panel: HWND) {
         .get_setting(OPACITY_KEY)
         .and_then(|s| s.parse::<u8>().ok())
         .map(|n| n.clamp(60, 255))
+        .unwrap_or(255);
+    // 字体色与卡片样式（背景图编辑器设置）
+    st.text_override = st
+        .svc
+        .db
+        .get_setting("bubble.text_color")
+        .and_then(|s| crate::widget_native::parse_color_ref(&s));
+    st.card_color = st
+        .svc
+        .db
+        .get_setting("bubble.card_color")
+        .and_then(|s| crate::widget_native::parse_color_ref(&s));
+    st.card_alpha = st
+        .svc
+        .db
+        .get_setting("bubble.card_alpha")
+        .and_then(|s| s.parse().ok())
+        .map(|n: u8| n.clamp(0, 255))
         .unwrap_or(255);
     let _ = SetLayeredWindowAttributes(badge, COLORREF(0), st.alpha, LWA_ALPHA);
     let _ = SetLayeredWindowAttributes(panel, COLORREF(0), st.alpha, LWA_ALPHA);
@@ -581,6 +620,9 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         btn_detail: Default::default(),
         busy: false,
         list_scroll: 0,
+        text_override: None,
+        card_color: None,
+        card_alpha: 255,
     });
 
     // 默认位置：主屏工作区底部上方，避开任务栏与时钟
@@ -1064,7 +1106,7 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-    let th = dark_theme();
+    let th = themed(st);
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
 
@@ -1167,7 +1209,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-    let th = dark_theme();
+    let th = themed(st);
     let dpi = st.dpi;
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
@@ -1384,7 +1426,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     ];
     for (title_s, val_s, bar_pct) in cards {
         let rr = RECT { left: card_left, top: cy, right: card_right, bottom: cy + card_h };
-        round_fill(hdc, &rr, scale(10, dpi), th.panel, th.border);
+        round_fill(hdc, &rr, scale(10, dpi), badge_card_fill(&th, st), th.border);
         // 左侧小圆图标（accent 色块）
         let ic = scale(12, dpi);
         let brush = CreateSolidBrush(th.accent);
@@ -1438,7 +1480,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     let start = st.list_scroll.min(max_off);
     let list_h = list_head + shown as i32 * (row_h + scale(2, dpi)) + scale(10, dpi);
     let lr = RECT { left: pad, top: list_top, right: w - pad, bottom: list_top + list_h };
-    round_fill(hdc, &lr, scale(10, dpi), th.panel, th.border);
+    round_fill(hdc, &lr, scale(10, dpi), badge_card_fill(&th, st), th.border);
     let mut hr = RECT {
         left: lr.left + scale(12, dpi),
         top: lr.top + scale(6, dpi),
@@ -1456,9 +1498,9 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
             right: lr.right - scale(8, dpi),
             bottom: ry + row_h,
         };
-        // 活跃账号行高亮
+        // 活跃账号行高亮（跟随卡片不透明度）
         if r.id == st.active_id {
-            round_fill(hdc, &rr, scale(8, dpi), COLORREF(0x403052), th.accent);
+            round_fill(hdc, &rr, scale(8, dpi), crate::widget_native::blend_color(COLORREF(0x403052), th.bg, st.card_alpha), th.accent);
         }
         // 状态点：活跃 = accent 实心，否则灰
         let dot = scale(6, dpi);

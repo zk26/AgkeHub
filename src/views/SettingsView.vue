@@ -15,6 +15,7 @@ import {
 import type { SettingsOverview } from "../api/types";
 import { appConfirm, pushToast, showError } from "../stores/ui";
 import { useTheme, THEMES } from "../stores/theme";
+import BgEditorModal from "../components/BgEditorModal.vue";
 
 const overview = ref<SettingsOverview>({
   settings: [],
@@ -226,6 +227,7 @@ async function onBgFile(e: Event, key: string) {
   if (!file) return;
   if (file.size > 8 * 1024 * 1024) {
     pushToast("error", "图片过大（超过 8MB），请先压缩");
+    input.value = "";
     return;
   }
   try {
@@ -235,30 +237,59 @@ async function onBgFile(e: Event, key: string) {
       reader.onerror = () => reject(new Error("读取图片失败"));
       reader.readAsDataURL(file);
     });
-    // 缩放到宽 512 的 PNG，控制存储与绘制开销
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const im = new Image();
-      im.onload = () => resolve(im);
-      im.onerror = () => reject(new Error("解析图片失败"));
-      im.src = dataUrl;
-    });
-    const scale = Math.min(1, 512 / img.width);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas 不可用");
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const b64 = canvas.toDataURL("image/png").split(",")[1];
-    if (b64.length > 1_500_000) {
-      pushToast("error", "图片缩放后仍过大，请选择更简单的图片");
-      return;
-    }
-    await saveSetting(key, b64);
+    // 选图后进编辑弹窗：裁剪取景 / 预览 / 字体色 / 卡片颜色与透明度
+    bgEditor.value = {
+      target: key.startsWith("widget") ? "widget" : "bubble",
+      img: dataUrl,
+    };
   } catch (err) {
-    showError(err, "处理背景图失败");
+    showError(err, "读取背景图失败");
   } finally {
     input.value = "";
+  }
+}
+
+// —— 背景图编辑弹窗 ——
+const bgEditor = ref<{ target: "widget" | "bubble"; img: string } | null>(null);
+
+async function applyBgEditor(payload: {
+  bgB64: string;
+  textColor: string;
+  cardColor: string;
+  cardAlpha: number;
+}) {
+  const t = bgEditor.value?.target;
+  bgEditor.value = null;
+  if (!t) return;
+  const bgKey = t === "widget" ? "widget.bg_image" : "bubble.bg_image";
+  const textKey = t === "widget" ? "widget.text_color" : "bubble.text_color";
+  const cardKey = t === "widget" ? "widget.card_color" : "bubble.card_color";
+  const alphaKey = t === "widget" ? "widget.card_alpha" : "bubble.card_alpha";
+  saving.value = true;
+  try {
+    await Promise.all([
+      settingsSet(bgKey, payload.bgB64),
+      settingsSet(textKey, payload.textColor),
+      settingsSet(cardKey, payload.cardColor),
+      settingsSet(alphaKey, String(payload.cardAlpha)),
+    ]);
+    const arr = overview.value.settings as [string, string][];
+    const put = (k: string, v: string) => {
+      const item = arr.find(([kk]) => kk === k);
+      if (item) item[1] = v;
+      else arr.push([k, v]);
+    };
+    if (t === "widget") overview.value.widget_has_bg = true;
+    else overview.value.bubble_has_bg = true;
+    put(bgKey, "");
+    put(textKey, payload.textColor);
+    put(cardKey, payload.cardColor);
+    put(alphaKey, String(payload.cardAlpha));
+    pushToast("success", "背景与卡片样式已应用");
+  } catch (err) {
+    showError(err, "保存背景样式失败");
+  } finally {
+    saving.value = false;
   }
 }
 
@@ -362,12 +393,21 @@ async function openDataDir() {
       </div>
     </div>
 
-    <!-- 悬浮窗外观自定义 -->
+    <!-- 桌面余额小插件（开关 + 外观合并） -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">
-        <span>悬浮窗外观</span>
-        <span class="muted">背景图 / 字体颜色 / 不透明度，保存后立即生效</span>
+        <span>桌面余额小插件</span>
+        <span class="muted">半透明悬浮窗，可拖动、可置顶；外观保存后立即生效</span>
       </div>
+      <label class="check-row" style="margin-bottom: 12px">
+        <input
+          type="checkbox"
+          :checked="boolSetting('app.auto_widget')"
+          :disabled="pluginBusy === 'app.auto_widget'"
+          @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
+        />
+        启用桌面余额小插件
+      </label>
       <div class="grid" style="grid-template-columns: repeat(3, 1fr); gap: 14px">
         <div class="field">
           <label>背景图（{{ hasBg ? "已设置" : "未设置" }}，留空使用主题底色）</label>
@@ -421,12 +461,21 @@ async function openDataDir() {
       </div>
     </div>
 
-    <!-- 余额气泡外观 -->
+    <!-- 余额气泡（开关 + 外观合并） -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">
-        <span>余额气泡外观</span>
-        <span class="muted">拖动气泡可自定义位置，背景图 / 不透明度保存后立即生效</span>
+        <span>余额气泡</span>
+        <span class="muted">仅悬停时显示详情，拖动气泡可调整位置；外观保存后立即生效</span>
       </div>
+      <label class="check-row" style="margin-bottom: 12px">
+        <input
+          type="checkbox"
+          :checked="boolSetting('tray_badge.enabled')"
+          :disabled="pluginBusy === 'tray_badge.enabled'"
+          @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '余额气泡')"
+        />
+        启用余额气泡
+      </label>
       <div class="grid" style="grid-template-columns: repeat(3, 1fr); gap: 14px">
         <div class="field">
           <label>背景图（{{ hasBubbleBg ? "已设置" : "未设置" }}，留空使用默认深色底）</label>
@@ -636,40 +685,6 @@ async function openDataDir() {
       </div>
     </div>
 
-    <!-- 桌面余额小插件（独立开关） -->
-    <div class="panel" style="margin-bottom: 16px">
-      <div class="panel-title">
-        <span>桌面余额小插件</span>
-        <span class="muted">半透明悬浮窗，可拖动、可置顶</span>
-      </div>
-      <label class="check-row">
-        <input
-          type="checkbox"
-          :checked="boolSetting('app.auto_widget')"
-          :disabled="pluginBusy === 'app.auto_widget'"
-          @change="(e: Event) => togglePlugin('app.auto_widget', (e.target as HTMLInputElement).checked, '桌面小插件')"
-        />
-        启用桌面余额小插件
-      </label>
-    </div>
-
-    <!-- 余额气泡（独立开关） -->
-    <div class="panel" style="margin-bottom: 16px">
-      <div class="panel-title">
-        <span>余额气泡</span>
-        <span class="muted">仅悬停时显示详情，拖动气泡可调整位置</span>
-      </div>
-      <label class="check-row">
-        <input
-          type="checkbox"
-          :checked="boolSetting('tray_badge.enabled')"
-          :disabled="pluginBusy === 'tray_badge.enabled'"
-          @change="(e: Event) => togglePlugin('tray_badge.enabled', (e.target as HTMLInputElement).checked, '余额气泡')"
-        />
-        启用余额气泡
-      </label>
-    </div>
-
     <!-- 平台凭证配置 -->
     <div class="panel" style="margin-bottom: 16px">
       <div class="panel-title">
@@ -784,6 +799,18 @@ async function openDataDir() {
         · 迁移到新电脑：复制数据文件夹 + 导出凭证管理器中的 Agkehub 条目即可。
       </p>
     </div>
+
+    <!-- 背景图编辑弹窗（裁剪 / 预览 / 字体色 / 卡片颜色与透明度） -->
+    <BgEditorModal
+      v-if="bgEditor"
+      :img-src="bgEditor.img"
+      :target="bgEditor.target"
+      :text-color="settingValue(bgEditor.target === 'widget' ? 'widget.text_color' : 'bubble.text_color')"
+      :card-color="settingValue(bgEditor.target === 'widget' ? 'widget.card_color' : 'bubble.card_color')"
+      :card-alpha="Number(settingValue(bgEditor.target === 'widget' ? 'widget.card_alpha' : 'bubble.card_alpha') || 255)"
+      @apply="applyBgEditor"
+      @close="bgEditor = null"
+    />
 </template>
 
 <style scoped>

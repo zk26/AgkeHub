@@ -24,10 +24,17 @@ pub const SET_WIDGET_OPACITY: &str = "widget.opacity";
 pub const SET_WIDGET_TEXT_COLOR: &str = "widget.text_color";
 pub const SET_WIDGET_BG_IMAGE: &str = "widget.bg_image";
 pub const SET_WIDGET_TOPMOST: &str = "widget.topmost";
+/// 悬浮窗卡片颜色（#RRGGBB，空 = 主题面板色）与不透明度（0-255，255 不透明）
+pub const SET_WIDGET_CARD_COLOR: &str = "widget.card_color";
+pub const SET_WIDGET_CARD_ALPHA: &str = "widget.card_alpha";
 /// 余额气泡外观与位置
 pub const SET_BUBBLE_BG_IMAGE: &str = "bubble.bg_image";
 pub const SET_BUBBLE_OPACITY: &str = "bubble.opacity";
 pub const SET_BUBBLE_POSITION: &str = "bubble.position";
+/// 余额气泡/详情面板字体色与卡片颜色、卡片不透明度
+pub const SET_BUBBLE_TEXT_COLOR: &str = "bubble.text_color";
+pub const SET_BUBBLE_CARD_COLOR: &str = "bubble.card_color";
+pub const SET_BUBBLE_CARD_ALPHA: &str = "bubble.card_alpha";
 /// 余额气泡尺寸（像素）：默认高 42（旧值 34 的 1.25 倍）、宽 148
 pub const SET_BUBBLE_WIDTH: &str = "bubble.width";
 pub const SET_BUBBLE_HEIGHT: &str = "bubble.height";
@@ -61,9 +68,14 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_WIDGET_TEXT_COLOR,
     SET_WIDGET_BG_IMAGE,
     SET_WIDGET_TOPMOST,
+    SET_WIDGET_CARD_COLOR,
+    SET_WIDGET_CARD_ALPHA,
     SET_BUBBLE_BG_IMAGE,
     SET_BUBBLE_OPACITY,
     SET_BUBBLE_POSITION,
+    SET_BUBBLE_TEXT_COLOR,
+    SET_BUBBLE_CARD_COLOR,
+    SET_BUBBLE_CARD_ALPHA,
     SET_BUBBLE_WIDTH,
     SET_BUBBLE_HEIGHT,
     SET_BUBBLE_CONTENT,

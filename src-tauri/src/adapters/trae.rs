@@ -90,9 +90,6 @@ impl TraeAdapter {
         }
         h.push(("x-device-brand".to_string(), "Agkehub".to_string()));
         h.push(("x-device-type".to_string(), "desktop".to_string()));
-        // 开源社区实证：官网签到接口校验来源域，缺失可能被风控拦截
-        h.push(("Origin".to_string(), "https://www.trae.cn/".to_string()));
-        h.push(("Referer".to_string(), "https://www.trae.cn/".to_string()));
         if let Some(uid) = bundle
             .open_id
             .clone()
@@ -635,7 +632,7 @@ impl PlatformAdapter for TraeAdapter {
                 account_id,
                 "/trae/api/v2/ug/checkin_credits/claim",
                 &bundle,
-                &serde_json::json!({ "req_source": 1 }),
+                &serde_json::json!({}),
                 true,
             )
             .await?;
@@ -703,7 +700,7 @@ impl TraeAdapter {
                 account_id,
                 "/trae/api/v2/ug/checkin_credits/status",
                 bundle,
-                &serde_json::json!({ "req_source": 1 }),
+                &serde_json::json!({}),
                 true,
             )
             .await?;
