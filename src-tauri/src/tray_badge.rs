@@ -401,6 +401,8 @@ unsafe fn paint_background(hdc: HDC, st: &BadgeState, w: i32, h: i32) {
     let th = dark_theme();
     crate::widget_native::fill(hdc, &full, th.bg);
     if let Some(bg) = &st.bg {
+        // 等比覆盖居中（object-fit: cover），与背景编辑器预览取景一致，不拉伸变形。
+        // 遮罩已由编辑器烘焙进图片（所见即所得），此处不再叠运行时遮罩
         let bg_dc = CreateCompatibleDC(Some(hdc));
         let old_bg = SelectObject(bg_dc, bg.hbmp.into());
         let blend = BLENDFUNCTION {
@@ -409,26 +411,25 @@ unsafe fn paint_background(hdc: HDC, st: &BadgeState, w: i32, h: i32) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = AlphaBlend(hdc, 0, 0, w, h, bg_dc, 0, 0, bg.w, bg.h, blend);
+        let (bw, bh) = (bg.w.max(1) as f64, bg.h.max(1) as f64);
+        let s = (w as f64 / bw).max(h as f64 / bh);
+        let dw = (bw * s).round() as i32;
+        let dh = (bh * s).round() as i32;
+        let _ = AlphaBlend(
+            hdc,
+            (w - dw) / 2,
+            (h - dh) / 2,
+            dw,
+            dh,
+            bg_dc,
+            0,
+            0,
+            bg.w,
+            bg.h,
+            blend,
+        );
         SelectObject(bg_dc, old_bg);
         let _ = DeleteDC(bg_dc);
-        // 深色遮罩保证文字可读
-        let mask = CreateCompatibleDC(Some(hdc));
-        let mask_bmp = windows::Win32::Graphics::Gdi::CreateCompatibleBitmap(
-            hdc, w, h,
-        );
-        let old_mask = SelectObject(mask, mask_bmp.into());
-        crate::widget_native::fill(mask, &full, th.bg);
-        let blend_mask = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 150,
-            AlphaFormat: 0,
-        };
-        let _ = AlphaBlend(hdc, 0, 0, w, h, mask, 0, 0, w, h, blend_mask);
-        SelectObject(mask, old_mask);
-        let _ = DeleteObject(mask_bmp.into());
-        let _ = DeleteDC(mask);
     }
 }
 

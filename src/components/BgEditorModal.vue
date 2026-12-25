@@ -2,12 +2,17 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import Modal from "./Modal.vue";
 
-/// 背景图编辑弹窗：平移缩放裁剪 + 实时预览 + 字体色 / 卡片颜色 / 卡片透明度。
-/// 保存时按预览可视区域烘焙 PNG（宽 512），与原背景图存储格式一致（base64 PNG 无前缀）。
+/// 背景图编辑弹窗：平移缩放裁剪 + 实时预览 + 字体色 / 卡片颜色 / 卡片透明度 / 背景遮罩。
+/// 预览与实际面板所见即所得：
+/// - 遮罩在保存时烘焙进 PNG（实际面板不再叠运行时遮罩）
+/// - 实际面板按等比覆盖居中显示烘焙图，与预览取景一致
+/// - mock 布局对齐 GDI 实际绘制（气泡=大圆环+右侧进度卡；小插件=分组行+底部按钮）
 const props = defineProps<{
   imgSrc: string;
-  /// widget = 桌面小插件预览；bubble = 余额气泡/详情面板预览
+  /// widget = 桌面小插件预览；bubble = 余额气泡详情面板预览
   target: "widget" | "bubble";
+  /// 预览框宽高比 = 实际面板当前宽/高（气泡固定 430/560，小插件按 widget.size）
+  aspect: number;
   textColor: string;
   cardColor: string;
   cardAlpha: number;
@@ -32,13 +37,19 @@ const panY = ref(0);
 const text = ref(props.textColor);
 const card = ref(props.cardColor);
 const alpha = ref(props.cardAlpha);
+/// 背景遮罩不透明度（烘焙进图片；150 ≈ 旧版运行时遮罩观感）
+const mask = ref(150);
 const boxRef = ref<HTMLDivElement | null>(null);
 const imgEl = ref<HTMLImageElement | null>(null);
 const natural = ref({ w: 0, h: 0 });
 const busy = ref(false);
 
-/// 裁剪目标宽高比：小插件竖版 / 气泡面板近方版
-const aspect = computed(() => (props.target === "widget" ? 296 / 500 : 380 / 540));
+/// 遮罩颜色 = 面板底色（小插件随主题 --bg-1；气泡固定深色玻璃 #20141C）
+const maskColor = (() => {
+  if (props.target === "bubble") return "#20141C";
+  const v = getComputedStyle(document.body).getPropertyValue("--bg-1").trim();
+  return /^#[0-9a-fA-F]{6}$/.test(v) ? v : "#0a0e27";
+})();
 
 function onImgLoad() {
   const el = imgEl.value;
@@ -123,10 +134,25 @@ const cardStyle = computed(() => ({
   background: rgba(card.value, alpha.value),
 }));
 const textStyle = computed(() => ({
-  color: text.value || "#ffffff",
+  color: text.value || "var(--text-0, #eef1ff)",
+}));
+/// 次要色：自定义字体色时按 GDI 同款公式（55%）派生，否则跟随主题
+const subStyle = computed(() => {
+  if (!text.value) return { color: "var(--text-1, #a9b1d6)" };
+  const hex = text.value.replace("#", "");
+  const dark = (x: string) => {
+    const v = parseInt(x, 16);
+    return Math.round((v * 55) / 100)
+      .toString(16)
+      .padStart(2, "0");
+  };
+  return { color: `#${dark(hex.slice(0, 2))}${dark(hex.slice(2, 4))}${dark(hex.slice(4, 6))}` };
+});
+const maskStyle = computed(() => ({
+  background: rgba(maskColor, mask.value),
 }));
 
-// —— 烘焙保存 ——
+// —— 烘焙保存（遮罩一并烘焙进图片） ——
 async function save() {
   const box = boxRef.value;
   const img = imgEl.value;
@@ -134,7 +160,7 @@ async function save() {
   busy.value = true;
   try {
     const bakeW = 512;
-    const bakeH = Math.round(bakeW / aspect.value);
+    const bakeH = Math.round(bakeW / props.aspect);
     const canvas = document.createElement("canvas");
     canvas.width = bakeW;
     canvas.height = bakeH;
@@ -151,6 +177,10 @@ async function save() {
       natural.value.w * s0,
       natural.value.h * s0,
     );
+    // 遮罩烘焙进图片：实际面板直接铺这张图，与预览完全一致
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = rgba(maskColor, mask.value);
+    ctx.fillRect(0, 0, bakeW, bakeH);
     const b64 = canvas.toDataURL("image/png").split(",")[1];
     if (b64.length > 1_500_000) {
       throw new Error("裁剪结果过大，请缩小缩放比例或换更简单的图片");
@@ -182,66 +212,89 @@ async function save() {
           @pointercancel="onPointerUp"
         >
           <img ref="imgEl" :src="imgSrc" :style="imgStyle" class="preview-img" @load="onImgLoad" />
+          <!-- 背景遮罩（与烘焙一致） -->
+          <div class="preview-mask" :style="maskStyle" />
 
-          <!-- 小插件模拟 -->
-          <div v-if="target === 'widget'" class="mock mock-widget" :style="textStyle">
-            <div class="mock-title">
+          <!-- 小插件模拟（对齐 widget_native::paint） -->
+          <div v-if="target === 'widget'" class="mock mock-widget">
+            <div class="mock-titlebar" :style="{ background: 'var(--bg-1, #0a0e27)' }">
               <span class="mock-logo" />
-              <span>AgkeHub</span>
-              <span class="mock-x">×</span>
+              <span :style="textStyle">AgkeHub</span>
+              <span class="mock-x" :style="textStyle">×</span>
+              <div class="mock-titleline" />
             </div>
-            <div class="mock-sec"><i /> 平台账号积分</div>
-            <div v-for="n in 3" :key="n" class="mock-row" :style="cardStyle">
+            <div class="mock-sec">
+              <i /> <span :style="subStyle">平台账号积分</span>
+            </div>
+            <div v-for="(r, i) in [['教育号', '0 credits'], ['小号', '615 credits'], ['小小号', '6.19 credits']]" :key="i" class="mock-row" :style="cardStyle">
               <span class="mock-dot" />
-              <span class="mock-name">{{ ["教育号", "小号", "小小号"][n - 1] }}</span>
-              <span class="mock-val">{{ ["0 credits", "615 credits", "6.19 credits"][n - 1] }}</span>
+              <span class="mock-name" :style="textStyle">{{ r[0] }}</span>
+              <span class="mock-val">{{ r[1] }}</span>
             </div>
-            <div class="mock-sec"><i /> AI 工具余额</div>
-            <div class="mock-row" :style="cardStyle">
-              <span class="mock-dot" />
-              <span class="mock-name">DeepSeek主力号</span>
-              <span class="mock-val">1.11 CNY</span>
+            <div class="mock-hint" :style="subStyle">…还有 2 个 · 滚轮查看更多</div>
+            <div class="mock-sec">
+              <i /> <span :style="subStyle">AI 工具余额</span>
             </div>
+            <div v-for="(r, i) in [['DeepSeek主力号', '1.11 CNY'], ['MIMO主号', '0.24 CNY']]" :key="'e' + i" class="mock-row" :style="cardStyle">
+              <span class="mock-dot mock-dot-dim" />
+              <span class="mock-name" :style="textStyle">{{ r[0] }}</span>
+              <span class="mock-val">{{ r[1] }}</span>
+            </div>
+            <div class="mock-updated" :style="subStyle">更新于 15:39:20</div>
             <div class="mock-btns">
               <span class="mock-btn mock-btn-primary">⟳ 刷新</span>
-              <span class="mock-btn" :style="cardStyle">置顶</span>
-              <span class="mock-btn" :style="cardStyle">▣ 主窗</span>
+              <span class="mock-btn" :style="textStyle">置顶</span>
+              <span class="mock-btn" :style="textStyle">▣ 主窗</span>
             </div>
           </div>
 
-          <!-- 余额气泡 / 详情面板模拟（含卡片） -->
-          <div v-else class="mock mock-bubble" :style="textStyle">
-            <div class="mock-title">
-              <span class="mock-logo" />
-              <span>Agkehub</span>
-              <span class="mock-x">⟳ ⚙</span>
+          <!-- 余额气泡详情面板模拟（对齐 tray_badge::paint_panel） -->
+          <div v-else class="mock mock-bubble">
+            <div class="mock-b-title">
+              <span class="mock-logo mock-logo-lg" />
+              <div class="mock-b-tt">
+                <span class="mock-b-name" :style="textStyle">Agkehub</span>
+                <span class="mock-b-sub" :style="subStyle">多平台 AI 账号管理</span>
+              </div>
+              <span class="mock-b-btn" :style="textStyle">⟳</span>
+              <span class="mock-b-btn" :style="textStyle">⚙</span>
             </div>
-            <div class="mock-stat" :style="cardStyle">
-              <span class="mock-stat-t">✳ 可用额度</span>
-              <span class="mock-stat-v">615 credits</span>
-              <span class="mock-bar"><i style="width: 51%" /></span>
+            <div class="mock-b-main">
+              <div class="mock-b-left">
+                <div class="mock-ring">
+                  <div class="mock-ring-arc" />
+                  <div class="mock-ring-in" />
+                  <div class="mock-ring-badge">32%</div>
+                </div>
+                <div class="mock-b-name2" :style="{ color: 'var(--accent, #d07fff)' }">小号</div>
+              </div>
+              <div class="mock-b-cards">
+                <div v-for="(c, i) in [['✳ 可用额度', '615 credits', 51], ['✳ 已用额度', '585 credits', 48], ['✳ 今日签到', '✓ 已签', 100]]" :key="i" class="mock-stat" :style="cardStyle">
+                  <div class="mock-stat-top">
+                    <span class="mock-stat-t" :style="subStyle">{{ c[0] }}</span>
+                    <span class="mock-stat-pct">{{ c[2] }}%</span>
+                  </div>
+                  <div class="mock-stat-v" :style="textStyle">{{ c[1] }}</div>
+                  <div class="mock-bar"><i :style="{ width: (c[2] as number) + '%' }" /></div>
+                </div>
+              </div>
             </div>
-            <div class="mock-stat" :style="cardStyle">
-              <span class="mock-stat-t">✳ 已用额度</span>
-              <span class="mock-stat-v">585 credits</span>
-              <span class="mock-bar"><i style="width: 48%" /></span>
+            <div class="mock-sec mock-sec-list">
+              <i /> <span :style="subStyle">账号列表（共 3 个）</span>
             </div>
-            <div class="mock-stat" :style="cardStyle">
-              <span class="mock-stat-t">✳ 今日签到</span>
-              <span class="mock-stat-v">✓ 已签</span>
-              <span class="mock-bar"><i style="width: 100%" /></span>
-            </div>
-            <div class="mock-sec"><i /> 账号列表（共 3 个）</div>
-            <div v-for="n in 2" :key="n" class="mock-row" :style="cardStyle">
+            <div v-for="(r, i) in [['小号', '615'], ['小小号', '6.19']]" :key="'b' + i" class="mock-row" :style="cardStyle">
               <span class="mock-dot" />
-              <span class="mock-name">{{ ["小号", "小小号"][n - 1] }}</span>
-              <span class="mock-val">{{ ["615", "6.19"][n - 1] }}</span>
+              <span class="mock-name" :style="textStyle">{{ r[0] }}</span>
+              <span class="mock-name mock-row-val" :style="textStyle">{{ r[1] }}</span>
             </div>
-            <div class="mock-foot">⚡ 上次刷新 13:33 · 查看详情 →</div>
+            <div class="mock-foot">
+              <span :style="subStyle">⚡ 上次刷新 13:33</span>
+              <span class="mock-btn mock-btn-detail" :style="textStyle">查看详情 →</span>
+            </div>
           </div>
         </div>
         <div class="muted" style="font-size: 12px; margin-top: 6px">
-          拖动预览平移取景，滚轮下方滑杆缩放；保存后按当前取景裁剪
+          拖动预览平移取景，滚轮下方滑杆缩放；保存后按当前取景裁剪，预览即最终效果
         </div>
       </div>
 
@@ -250,6 +303,10 @@ async function save() {
         <div class="field">
           <label>缩放（{{ Math.round(zoom * 100) }}%）</label>
           <input type="range" min="1" max="3" step="0.01" :value="zoom" @input="onZoomInput" />
+        </div>
+        <div class="field">
+          <label>背景遮罩（{{ Math.round((mask / 255) * 100) }}%，压暗背景让文字更清晰）</label>
+          <input type="range" min="0" max="255" step="1" :value="mask" @input="mask = Number(($event.target as HTMLInputElement).value)" />
         </div>
         <div class="field">
           <label>字体颜色（{{ text ? text : "跟随主题" }}）</label>
@@ -312,6 +369,11 @@ async function save() {
   transform-origin: center;
   pointer-events: none;
 }
+.preview-mask {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
 .ctrl-col {
   flex: 1;
   display: flex;
@@ -324,39 +386,56 @@ async function save() {
   margin-top: 6px;
 }
 
-/* —— 预览内模拟件 —— */
+/* —— 预览内模拟件（布局对齐 GDI 绘制） —— */
 .mock {
   position: absolute;
   inset: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px;
   font-size: 11px;
   pointer-events: none;
 }
-.mock-title {
+
+/* 小插件 */
+.mock-widget {
+  gap: 3px;
+  padding: 0 6px 6px;
+}
+.mock-titlebar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
+  height: 12.5%;
+  min-height: 24px;
+  padding: 0 6px;
+  margin: 0 -6px;
   font-weight: 600;
   font-size: 12px;
 }
-.mock-logo {
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  background: linear-gradient(135deg, #6a5cff, #b47aff);
+.mock-titleline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent, #4f7cff);
 }
 .mock-x {
   margin-left: auto;
   opacity: 0.85;
 }
+.mock-logo {
+  width: 13px;
+  height: 13px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, #6a5cff, #b47aff);
+  flex: none;
+}
 .mock-sec {
   display: flex;
   align-items: center;
   gap: 5px;
-  opacity: 0.85;
   margin-top: 2px;
   font-size: 10px;
 }
@@ -364,21 +443,26 @@ async function save() {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: #d07fff;
+  background: var(--accent, #d07fff);
+  flex: none;
 }
 .mock-row {
   display: flex;
   align-items: center;
   gap: 6px;
   border-radius: 6px;
-  padding: 5px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 4px 7px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
 .mock-dot {
   width: 12px;
   height: 12px;
   border-radius: 50%;
   background: linear-gradient(135deg, #4c8cff, #28d0a0);
+  flex: none;
+}
+.mock-dot-dim {
+  background: linear-gradient(135deg, #8a8f9c, #5b6070);
 }
 .mock-name {
   overflow: hidden;
@@ -387,56 +471,188 @@ async function save() {
 }
 .mock-val {
   margin-left: auto;
-  color: #d07fff;
+  color: var(--accent, #d07fff);
+  white-space: nowrap;
+}
+.mock-hint {
+  font-size: 9px;
+  opacity: 0.9;
+  padding: 0 4px;
+}
+.mock-updated {
+  margin-top: auto;
+  font-size: 9px;
+  text-align: right;
+  padding: 2px 2px 0;
 }
 .mock-btns {
-  margin-top: auto;
   display: flex;
-  gap: 6px;
+  gap: 5px;
 }
 .mock-btn {
   flex: 1;
   text-align: center;
   border-radius: 6px;
-  padding: 5px 0;
-  background: rgba(255, 255, 255, 0.1);
+  padding: 4px 0;
+  background: var(--panel-base, rgba(255, 255, 255, 0.1));
+  white-space: nowrap;
 }
 .mock-btn-primary {
-  background: #7a5cff;
+  background: var(--accent, #7a5cff);
   color: #fff;
 }
-.mock-stat {
+
+/* 气泡详情面板 */
+.mock-bubble {
+  gap: 4px;
+  padding: 8px 10px;
+}
+.mock-b-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 13%;
+  min-height: 30px;
+}
+.mock-logo-lg {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+}
+.mock-b-tt {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  line-height: 1.2;
+}
+.mock-b-name {
+  font-weight: 700;
+  font-size: 12px;
+}
+.mock-b-sub {
+  font-size: 8.5px;
+}
+.mock-b-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  margin-left: 2px;
+  background: #482e3a;
+}
+.mock-bubble .mock-btn {
+  background: #482e3a;
+}
+.mock-b-btn:first-of-type {
+  margin-left: auto;
+}
+.mock-b-main {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.mock-b-left {
+  width: 40%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.mock-ring {
+  position: relative;
+  width: 88%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 4px solid #38282e;
+}
+.mock-ring-arc {
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent, #d07fff) 0 32%, transparent 32% 100%);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+}
+.mock-ring-in {
+  position: absolute;
+  inset: 8px;
+  border-radius: 50%;
+  background: linear-gradient(150deg, #ffd6e8, #c7b8ff 55%, #9ad7ff);
+}
+.mock-ring-badge {
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--panel, #331f2a);
+  border: 1px solid var(--accent, #d07fff);
   border-radius: 8px;
-  padding: 6px 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 9px;
+  padding: 1px 7px;
+}
+.mock-b-name2 {
+  font-size: 9.5px;
+  font-weight: 600;
+}
+.mock-b-cards {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mock-stat {
+  border-radius: 7px;
+  padding: 4px 7px 5px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.mock-stat-top {
+  display: flex;
+  align-items: center;
 }
 .mock-stat-t {
-  font-size: 10px;
-  opacity: 0.85;
+  font-size: 8.5px;
+}
+.mock-stat-pct {
+  margin-left: auto;
+  font-size: 8.5px;
+  color: #f0d830;
 }
 .mock-stat-v {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 700;
 }
 .mock-bar {
   height: 3px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.15);
+  background: #3a3448;
   margin-top: 2px;
 }
 .mock-bar i {
   display: block;
   height: 100%;
   border-radius: 2px;
-  background: #d07fff;
+  background: #f0d830;
+}
+.mock-sec-list {
+  margin-top: 4px;
+}
+.mock-row-val {
+  margin-left: auto;
 }
 .mock-foot {
   margin-top: auto;
-  opacity: 0.75;
-  font-size: 10px;
-  text-align: right;
+  display: flex;
+  align-items: center;
+  font-size: 9px;
+}
+.mock-btn-detail {
+  margin-left: auto;
+  flex: none;
+  padding: 3px 9px;
 }
 </style>

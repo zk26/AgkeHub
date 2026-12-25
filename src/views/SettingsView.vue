@@ -252,6 +252,16 @@ async function onBgFile(e: Event, key: string) {
 // —— 背景图编辑弹窗 ——
 const bgEditor = ref<{ target: "widget" | "bubble"; img: string } | null>(null);
 
+/// 预览框宽高比 = 实际面板当前宽/高（所见即所得）：
+/// 气泡详情面板固定 430×560；小插件按 widget.size（逻辑像素，空 = 默认 296×425）
+const bgAspect = computed(() => {
+  if (bgEditor.value?.target === "bubble") return 430 / 560;
+  const sz = (settingValue("widget.size") || "").split(",").map((s) => Number(s.trim()));
+  const w = sz[0] > 0 ? sz[0] : 296;
+  const h = sz[1] > 0 ? sz[1] : 425;
+  return w / h;
+});
+
 async function applyBgEditor(payload: {
   bgB64: string;
   textColor: string;
@@ -805,6 +815,7 @@ async function openDataDir() {
       v-if="bgEditor"
       :img-src="bgEditor.img"
       :target="bgEditor.target"
+      :aspect="bgAspect"
       :text-color="settingValue(bgEditor.target === 'widget' ? 'widget.text_color' : 'bubble.text_color')"
       :card-color="settingValue(bgEditor.target === 'widget' ? 'widget.card_color' : 'bubble.card_color')"
       :card-alpha="Number(settingValue(bgEditor.target === 'widget' ? 'widget.card_alpha' : 'bubble.card_alpha') || 255)"

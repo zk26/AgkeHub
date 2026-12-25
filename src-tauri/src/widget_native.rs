@@ -1427,7 +1427,8 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
     // 背景（整窗主题底色，与前端同款"卡片浮于底色"的层次感）
     fill(mem, &full, th.bg);
 
-    // 自定义背景图：拉伸铺满窗口，再叠一层主题底色半透明遮罩保证文字可读
+    // 自定义背景图：等比覆盖居中（object-fit: cover），与背景编辑器预览取景一致，不拉伸变形。
+    // 遮罩已由编辑器烘焙进图片（所见即所得），此处不再叠运行时遮罩
     if let Some(bgimg) = &st.bg {
         let bg_dc = CreateCompatibleDC(Some(hdc));
         let old_bg = SelectObject(bg_dc, bgimg.hbmp.into());
@@ -1437,24 +1438,25 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = AlphaBlend(mem, 0, 0, w, h, bg_dc, 0, 0, bgimg.w, bgimg.h, blend_full);
+        let (bw, bh) = (bgimg.w.max(1) as f64, bgimg.h.max(1) as f64);
+        let s = (w as f64 / bw).max(h as f64 / bh);
+        let dw = (bw * s).round() as i32;
+        let dh = (bh * s).round() as i32;
+        let _ = AlphaBlend(
+            mem,
+            (w - dw) / 2,
+            (h - dh) / 2,
+            dw,
+            dh,
+            bg_dc,
+            0,
+            0,
+            bgimg.w,
+            bgimg.h,
+            blend_full,
+        );
         SelectObject(bg_dc, old_bg);
         let _ = DeleteDC(bg_dc);
-        // 主题色遮罩（constant alpha，弱化背景突出文字）
-        let mask = CreateCompatibleDC(Some(hdc));
-        let mask_bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_mask = SelectObject(mask, mask_bmp.into());
-        fill(mask, &full, th.bg);
-        let blend_mask = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 150,
-            AlphaFormat: 0,
-        };
-        let _ = AlphaBlend(mem, 0, 0, w, h, mask, 0, 0, w, h, blend_mask);
-        SelectObject(mask, old_mask);
-        let _ = DeleteObject(mask_bmp.into());
-        let _ = DeleteDC(mask);
     }
 
     // —— 标题栏：主题底色 + logo + 标题 + 关闭按钮，底部一条强调色细线 ——
