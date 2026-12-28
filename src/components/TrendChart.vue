@@ -24,7 +24,13 @@ type EChartsOption = ComposeOption<
 const props = defineProps<{
   days: string[];
   total: (number | null)[];
-  series: { accountId: string; platformId: string; name: string; values: (number | null)[] }[];
+  series: {
+    accountId: string;
+    platformId: string;
+    name: string;
+    deleted?: boolean;
+    values: (number | null)[];
+  }[];
 }>();
 
 /** 图例行：总量 + 各账号（key 用于点击聚焦） */
@@ -43,13 +49,53 @@ function cvar(name: string, fallback: string): string {
   return v || fallback;
 }
 
+/** 在册账号系列 / 已删除账号系列（后者聚合成一个图例） */
+const normalSeries = computed(() => props.series.filter((s) => !s.deleted));
+const deletedSeries = computed(() => props.series.filter((s) => s.deleted));
+
+/** 已删除账号展开状态：展开后图例下方列出各删除账号（账号 1/账号 2…） */
+const deletedExpanded = ref(false);
+function toggleDeletedExpand() {
+  deletedExpanded.value = !deletedExpanded.value;
+  // 收起时若正聚焦某个删除子线，恢复全部
+  if (
+    !deletedExpanded.value &&
+    focused.value !== null &&
+    deletedSeries.value.some((s) => s.accountId === focused.value)
+  ) {
+    focused.value = null;
+  }
+}
+
+/** 已删除账号的每日合计（全部为 null 的天保持 null） */
+const deletedAggValues = computed<(number | null)[]>(() => {
+  const out: (number | null)[] = new Array(props.days.length).fill(null);
+  for (const s of deletedSeries.value) {
+    s.values.forEach((v, i) => {
+      if (v != null && i < out.length) out[i] = (out[i] ?? 0) + v;
+    });
+  }
+  return out;
+});
+
+/** 展开后的删除子项（名字稳定用于 tooltip 匹配） */
+const deletedSubItems = computed(() =>
+  deletedSeries.value.map((s, i) => ({
+    key: s.accountId,
+    name: `账号 ${i + 1}`,
+    platformId: s.platformId,
+    color: SERIES_COLORS[(normalSeries.value.length + i) % SERIES_COLORS.length],
+    values: s.values,
+  })),
+);
+
 const legendItems = computed<LegendItem[]>(() => {
   // 依赖主题变量：切主题时图例色同步刷新
   void themeId.value;
   const items: LegendItem[] = [
     { key: "__total__", name: "总量", color: cvar("--accent", "#ec4899"), platformId: "" },
   ];
-  props.series.forEach((s, i) => {
+  normalSeries.value.forEach((s, i) => {
     items.push({
       key: s.accountId,
       name: s.name,
@@ -57,6 +103,14 @@ const legendItems = computed<LegendItem[]>(() => {
       platformId: s.platformId,
     });
   });
+  if (deletedSeries.value.length > 0) {
+    items.push({
+      key: "__deleted__",
+      name: "已删除账号",
+      color: cvar("--text-2", "#98989e"),
+      platformId: deletedSeries.value[0]?.platformId ?? "",
+    });
+  }
   return items;
 });
 
@@ -105,20 +159,78 @@ function buildOption(): EChartsOption {
   const border = cvar("--border", "rgba(0,0,0,0.08)");
   const { k, categories } = layout.value;
 
-  const visible = legendItems.value.filter(
-    (it) => focused.value === null || focused.value === it.key,
-  );
+  // 决定画哪些线：聚焦时只画对应一条；否则总量 + 在册账号 +（聚合/展开的）已删除账号
+  type Line = {
+    key: string;
+    name: string;
+    color: string;
+    values: (number | null)[];
+    isTotal: boolean;
+  };
+  const deletedColor = cvar("--text-2", "#98989e");
+  const lines: Line[] = [];
+  const totalLine: Line = {
+    key: "__total__",
+    name: "总量",
+    color: cvar("--accent", "#ec4899"),
+    values: props.total,
+    isTotal: true,
+  };
+  const aggLine: Line = {
+    key: "__deleted__",
+    name: "已删除账号",
+    color: deletedColor,
+    values: deletedAggValues.value,
+    isTotal: false,
+  };
+  if (focused.value === null) {
+    lines.push(totalLine);
+    for (const s of normalSeries.value) {
+      lines.push({
+        key: s.accountId,
+        name: s.name,
+        color: SERIES_COLORS[normalSeries.value.indexOf(s) % SERIES_COLORS.length],
+        values: s.values,
+        isTotal: false,
+      });
+    }
+    if (deletedSeries.value.length > 0) {
+      if (deletedExpanded.value) {
+        for (const sub of deletedSubItems.value) {
+          lines.push({ key: sub.key, name: sub.name, color: sub.color, values: sub.values, isTotal: false });
+        }
+      } else {
+        lines.push(aggLine);
+      }
+    }
+  } else if (focused.value === "__total__") {
+    lines.push(totalLine);
+  } else if (focused.value === "__deleted__") {
+    lines.push(aggLine);
+  } else {
+    const n = normalSeries.value.find((s) => s.accountId === focused.value);
+    if (n) {
+      lines.push({
+        key: n.accountId,
+        name: n.name,
+        color: SERIES_COLORS[normalSeries.value.indexOf(n) % SERIES_COLORS.length],
+        values: n.values,
+        isTotal: false,
+      });
+    } else {
+      const sub = deletedSubItems.value.find((s) => s.key === focused.value);
+      if (sub) {
+        lines.push({ key: sub.key, name: sub.name, color: sub.color, values: sub.values, isTotal: false });
+      }
+    }
+  }
 
-  const valueMap = new Map<string, (number | null)[]>();
-  valueMap.set("__total__", props.total);
-  props.series.forEach((s) => valueMap.set(s.accountId, s.values));
-
-  const series = visible.map((it) => {
-    const isTotal = it.key === "__total__";
+  const series = lines.map((it) => {
+    const isTotal = it.isTotal;
     return {
       name: it.name,
       type: "line" as const,
-      data: alignValues(valueMap.get(it.key) ?? []),
+      data: alignValues(it.values),
       smooth: 0.3,
       symbol: "circle",
       symbolSize: isTotal ? 7 : 5,
@@ -166,8 +278,8 @@ function buildOption(): EChartsOption {
           value: number | [string, number] | null;
           marker: string;
         };
-        const key = visible.find((it) => it.name === p.seriesName)?.key ?? "";
-        const vals = valueMap.get(key) ?? [];
+        const line = lines.find((l) => l.name === p.seriesName);
+        const vals = line?.values ?? [];
         const vRaw = Array.isArray(p.value) ? p.value[1] : p.value;
         const v = vRaw == null ? 0 : Number(vRaw);
         const dayIdx = p.dataIndex - k + (layout.value.n - 1);
@@ -218,7 +330,7 @@ onMounted(() => {
   }
 });
 
-watch([() => props.days, () => props.total, () => props.series, focused, themeId], render);
+watch([() => props.days, () => props.total, () => props.series, focused, deletedExpanded, themeId], render);
 
 onBeforeUnmount(() => {
   ro?.disconnect();
@@ -230,19 +342,49 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="trend-wrap">
-    <!-- 图例：头像 + 名字，点击只看该线，再点恢复全部 -->
+    <!-- 图例：头像 + 名字，点击只看该线，再点恢复全部；已删除账号聚合在最后，点击展开 -->
     <div class="trend-legend">
       <button
         v-for="it in legendItems"
         :key="it.key"
         type="button"
         class="legend-item"
-        :class="{ dim: focused !== null && focused !== it.key, on: focused === it.key }"
-        :title="focused === it.key ? '点击恢复全部' : '点击只看这条线'"
-        @click="toggleFocus(it.key)"
+        :class="{
+          dim: focused !== null && focused !== it.key,
+          on: focused === it.key || (it.key === '__deleted__' && deletedExpanded),
+        }"
+        :title="
+          it.key === '__deleted__'
+            ? deletedExpanded
+              ? '点击收起已删除账号'
+              : '点击展开已删除账号'
+            : focused === it.key
+              ? '点击恢复全部'
+              : '点击只看这条线'
+        "
+        @click="it.key === '__deleted__' ? toggleDeletedExpand() : toggleFocus(it.key)"
       >
         <PlatformLogo :platform-id="it.platformId" :name="it.name" :size="18" />
         <span class="legend-name">{{ it.name }}</span>
+        <span v-if="it.key === '__deleted__'" class="legend-caret">
+          {{ deletedExpanded ? "▾" : "▸" }}
+        </span>
+      </button>
+    </div>
+    <!-- 已删除账号展开列表 -->
+    <div v-if="deletedExpanded && deletedSubItems.length" class="trend-legend">
+      <button
+        v-for="sub in deletedSubItems"
+        :key="sub.key"
+        type="button"
+        class="legend-item legend-sub"
+        :class="{ dim: focused !== null && focused !== sub.key, on: focused === sub.key }"
+        :title="focused === sub.key ? '点击恢复全部' : '点击只看这条线'"
+        @click="toggleFocus(sub.key)"
+      >
+        <span class="legend-dot" :style="{ background: sub.color }" />
+        <PlatformLogo :platform-id="sub.platformId" :name="sub.name" :size="18" />
+        <span class="legend-name">{{ sub.name }}</span>
       </button>
     </div>
     <div ref="boxEl" class="trend-chart"></div>
@@ -291,6 +433,19 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.legend-caret {
+  font-size: 10px;
+  opacity: 0.7;
+}
+.legend-sub {
+  padding-left: 10px;
+}
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
 }
 .trend-chart {
   width: 100%;

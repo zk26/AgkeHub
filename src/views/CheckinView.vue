@@ -12,7 +12,6 @@ import {
 } from "../api";
 import type {
   Account,
-  CheckinPrepareResult,
   CheckinRecord,
   CheckinStatusInfo,
   TaskRecord,
@@ -26,7 +25,6 @@ const accounts = ref<Account[]>([]);
 const statuses = ref<CheckinStatusInfo[]>([]);
 const loading = ref(true);
 const preparing = ref(false);
-const prepareResult = ref<CheckinPrepareResult | null>(null);
 
 // 批量签到勾选（默认全选，load 时重置）
 const selected = ref<Set<string>>(new Set());
@@ -38,6 +36,14 @@ function toggleSelect(id: string, on: boolean) {
   persistSelection();
 }
 const selectedCount = computed(() => selected.value.size);
+// 全选 / 全不选
+const allSelected = computed(
+  () => accounts.value.length > 0 && accounts.value.every((a) => selected.value.has(a.id)),
+);
+function toggleAll(on: boolean) {
+  selected.value = on ? new Set(accounts.value.map((a) => a.id)) : new Set();
+  persistSelection();
+}
 
 // 人工确认弹窗
 const confirming = ref<Account | null>(null);
@@ -93,25 +99,6 @@ onMounted(load);
 watch(checkinTick, () => {
   if (!preparing.value) void load();
 });
-
-async function prepare() {
-  preparing.value = true;
-  try {
-    const ids = [...selected.value];
-    prepareResult.value = await checkinPrepareBatch({
-      account_ids: ids,
-    });
-    pushToast(
-      "info",
-      `准备完成：自动签到 ${prepareResult.value.supported} · 需人工 ${prepareResult.value.manual_required} · 不支持 ${prepareResult.value.unsupported} · 未授权 ${prepareResult.value.unauthorized}`,
-      6000,
-    );
-  } catch (err) {
-    showError(err, "准备批量签到失败");
-  } finally {
-    preparing.value = false;
-  }
-}
 
 /** 轮询单个签到任务直到结束（约 90s 超时） */
 function pollTask(taskId: string): Promise<boolean> {
@@ -261,13 +248,16 @@ const recordStatusLabels: Record<CheckinRecord["status"], string> = {
       <button class="btn btn-primary" :disabled="preparing || selectedCount === 0" @click="executeBatch">
         ⚡ {{ preparing ? "签到中…" : `批量签到（已选 ${selectedCount}）` }}
       </button>
-      <button class="btn" :disabled="preparing || selectedCount === 0" @click="prepare">准备明细</button>
       <button class="btn" @click="loadHistory">历史记录</button>
-      <span class="muted" v-if="prepareResult">
-        自动 {{ prepareResult.supported }} · 人工 {{ prepareResult.manual_required }} · 不支持
-        {{ prepareResult.unsupported }} · 未授权 {{ prepareResult.unauthorized }}
-      </span>
-      <span class="muted" v-else>勾选参与批量签到的账号，不支持的平台会自动跳过</span>
+      <span class="muted">勾选参与批量签到的账号，不支持的平台会自动跳过</span>
+      <label class="batch-check" style="margin-left: auto" title="一键勾选 / 取消全部账号">
+        <input
+          type="checkbox"
+          :checked="allSelected"
+          @change="toggleAll(($event.target as HTMLInputElement).checked)"
+        />
+        全选
+      </label>
     </div>
   </div>
 
@@ -313,55 +303,13 @@ const recordStatusLabels: Record<CheckinRecord["status"], string> = {
         <template v-else>可尝试自动签到。</template>
       </div>
       <div class="actions-row">
-        <button
-          v-if="prepareResult?.items.find((i) => i.account_id === a.id)?.mode === 'supported'"
-          class="btn btn-sm btn-primary"
-          @click="executeOne(a)"
-        >
-          自动签到
+        <button class="btn btn-sm btn-primary" :disabled="preparing" @click="executeOne(a)">
+          签到
         </button>
         <button class="btn btn-sm" @click="openConfirm(a)">确认结果</button>
         <button class="btn btn-sm" @click="openOfficial(a)">官方入口</button>
       </div>
     </div>
-  </div>
-
-  <!-- 准备结果明细 -->
-  <div v-if="prepareResult" class="panel" style="margin-top: 16px">
-    <div class="panel-title">批量签到准备明细</div>
-    <table class="table">
-      <thead>
-        <tr>
-          <th>账号</th>
-          <th>平台</th>
-          <th>模式</th>
-          <th>说明</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="i in prepareResult.items" :key="i.account_id">
-          <td>{{ i.account_name }}</td>
-          <td>{{ i.platform_id }}</td>
-          <td>
-            <span
-              :class="
-                'badge ' +
-                (i.mode === 'supported'
-                  ? 'badge-ok'
-                  : i.mode === 'manual_required'
-                    ? 'badge-warn'
-                    : i.mode === 'unauthorized'
-                      ? 'badge-err'
-                      : 'badge-muted')
-              "
-            >
-              {{ i.mode }}
-            </span>
-          </td>
-          <td class="muted">{{ i.reason ?? "-" }}</td>
-        </tr>
-      </tbody>
-    </table>
   </div>
 
   <!-- 人工确认 -->

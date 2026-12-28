@@ -446,6 +446,8 @@ pub struct UsageData {
 pub struct CreditStatistics {
     /// 当前可信积分总量（同单位聚合，仅 data_status = ok）
     pub total_available_credits: Option<f64>,
+    /// 已使用积分合计（同上口径：total - available 的已消耗部分）
+    pub total_used_credits: Option<f64>,
     pub unit: Option<String>,
     pub accounts_with_data: usize,
     pub today_gained: Option<f64>,

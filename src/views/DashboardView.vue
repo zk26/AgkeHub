@@ -65,11 +65,6 @@ const trend = ref<CreditTrend | null>(null);
 const loading = ref(true);
 const detailLoading = ref(true);
 
-function trendAccountName(accountId: string): string {
-  const acc = accounts.value.find((a) => a.id === accountId);
-  return acc ? acc.account_name : "已删账号";
-}
-
 function checkinStatusOf(accountId: string): string | undefined {
   return checkinStatuses.value.find((s) => s.account_id === accountId)?.status;
 }
@@ -96,14 +91,19 @@ watch(checkinTick, () => {
   void load();
 });
 
-/** 趋势图系列数据（ECharts：图例带头像，点击名字/头像只看该线） */
+/** 趋势图系列数据（ECharts：图例带头像，点击名字/头像只看该线）。
+ * 已删除账号标记 deleted，由 TrendChart 聚合成单个「已删除账号」图例 */
 const trendSeries = computed(() =>
-  (trend.value?.series ?? []).map((s) => ({
-    accountId: s.account_id,
-    platformId: s.platform_id,
-    name: trendAccountName(s.account_id),
-    values: s.values,
-  })),
+  (trend.value?.series ?? []).map((s) => {
+    const acc = accounts.value.find((a) => a.id === s.account_id);
+    return {
+      accountId: s.account_id,
+      platformId: s.platform_id,
+      name: acc ? acc.account_name : "已删账号",
+      deleted: !acc,
+      values: s.values,
+    };
+  }),
 );
 
 /** 趋势图是否有可信数据点 */
@@ -117,6 +117,8 @@ const hasTrendData = computed(() => {
 const authorizedCount = computed(
   () => accounts.value.filter((a) => a.auth_status === "authorized").length,
 );
+/** 账号覆盖的平台数（用于统计卡「账号 ✦ 平台」） */
+const platformCount = computed(() => new Set(accounts.value.map((a) => a.platform_id)).size);
 const checkedInToday = computed(
   () => checkinStatuses.value.filter((s) => s.status === "checked_in").length,
 );
@@ -329,6 +331,13 @@ onUnmounted(stopAutoQuery);
   font-size: 11px;
   margin-top: 2px;
 }
+/* 「账号 ✦ 平台」分隔符：颜色随主题强调色变化 */
+.stat-sep {
+  color: var(--accent);
+  font-size: 0.62em;
+  margin: 0 3px;
+  vertical-align: 2px;
+}
 </style>
 
 <template>
@@ -375,8 +384,10 @@ onUnmounted(stopAutoQuery);
 
     <div class="grid" style="grid-template-columns: repeat(4, 1fr); margin-bottom: 20px">
       <div class="stat-card stat-link" @click="$router.push('/accounts')">
-        <div class="stat-label">账号总数</div>
-        <div class="stat-value">{{ accounts.length }}</div>
+        <div class="stat-label">账号 / 平台</div>
+        <div class="stat-value">
+          {{ accounts.length }} <span class="stat-sep">✦</span> {{ platformCount }}
+        </div>
         <div class="muted">已授权 {{ authorizedCount }} 个 · 点击管理</div>
       </div>
       <div class="stat-card stat-link" @click="$router.push('/credits')">
@@ -392,12 +403,13 @@ onUnmounted(stopAutoQuery);
         <div class="stat-value" style="color: var(--success)">{{ checkedInToday }}</div>
         <div class="muted">{{ manualPending }} 个账号待处理 · 点击签到</div>
       </div>
-      <div class="stat-card stat-link" @click="$router.push('/about')">
-        <div class="stat-label">已接入平台</div>
-        <div class="stat-value">{{ platforms.length }}</div>
-        <div class="muted">
-          {{ platforms.map((p) => p.platform_name).join(" / ") }}
+      <div class="stat-card stat-link" @click="$router.push('/credits')">
+        <div class="stat-label">已使用的积分</div>
+        <div class="stat-value" style="color: var(--warning, #f59e0b)">
+          {{ fmtNum(stats?.total_used_credits) }}
+          <span class="muted" style="font-size: 13px">{{ stats?.unit ?? "" }}</span>
         </div>
+        <div class="muted">覆盖 {{ stats?.accounts_with_data ?? 0 }} 个账号 · 点击查看</div>
       </div>
     </div>
 

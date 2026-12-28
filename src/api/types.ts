@@ -298,6 +298,7 @@ export interface CreditRefreshItem {
 
 export interface CreditStatistics {
   total_available_credits: number | null;
+  total_used_credits: number | null;
   unit: string | null;
   accounts_with_data: number;
   today_gained: number | null;

@@ -439,6 +439,7 @@ pub fn credit_statistics(state: State<'_, AppState>) -> AgResult<ApiResponse<Cre
         .map(|(u, _)| u.clone());
 
     let mut total_available = 0.0f64;
+    let mut total_used = 0.0f64;
     let mut accounts_with_data = 0usize;
     let mut distribution: std::collections::HashMap<(String, String), (f64, Option<f64>, usize)> =
         Default::default();
@@ -449,6 +450,9 @@ pub fn credit_statistics(state: State<'_, AppState>) -> AgResult<ApiResponse<Cre
         accounts_with_data += 1;
         if let Some(av) = c.available_credits {
             total_available += av;
+        }
+        if let Some(u) = c.used_credits {
+            total_used += u;
         }
         let entry = distribution
             .entry((a.platform_id.clone(), c.unit.clone()))
@@ -493,6 +497,11 @@ pub fn credit_statistics(state: State<'_, AppState>) -> AgResult<ApiResponse<Cre
     Ok(ApiResponse::ok(CreditStatistics {
         total_available_credits: if accounts_with_data > 0 {
             Some(total_available)
+        } else {
+            None
+        },
+        total_used_credits: if accounts_with_data > 0 {
+            Some(total_used)
         } else {
             None
         },
