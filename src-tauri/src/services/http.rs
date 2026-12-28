@@ -217,16 +217,22 @@ pub async fn post_json_raw(
         .await
         .map_err(|e| AgError::from(e).with_platform(platform_id))?;
     let status = resp.status();
-    let value: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| {
-            AgError::new(
+    let text = resp.text().await.unwrap_or_default();
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            // 非 JSON 错误体（网关 HTML/纯文本/空）按 HTTP 状态映射为鉴权/限流等
+            // 语义错误，避免 401 被误报成「响应 JSON 解析失败」
+            if !status.is_success() {
+                return Err(status_error(status, Some(platform_id.to_string())));
+            }
+            return Err(AgError::new(
                 ErrorCode::InvalidResponse,
                 format!("响应 JSON 解析失败（HTTP {status}）：{e}"),
             )
-            .with_platform(platform_id)
-        })?;
+            .with_platform(platform_id));
+        }
+    };
     Ok((value, status))
 }
 

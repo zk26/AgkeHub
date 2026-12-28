@@ -67,7 +67,7 @@ async function load() {
     } catch {
       saved = null;
     }
-    if (saved && Array.isArray(saved) && saved.length > 0) {
+    if (Array.isArray(saved)) {
       selected.value = new Set(a.filter((x) => saved.includes(x.id)).map((x) => x.id));
     } else {
       selected.value = new Set(a.map((x) => x.id));
@@ -99,7 +99,7 @@ async function prepare() {
   try {
     const ids = [...selected.value];
     prepareResult.value = await checkinPrepareBatch({
-      account_ids: ids.length ? ids : null,
+      account_ids: ids,
     });
     pushToast(
       "info",
@@ -247,6 +247,12 @@ async function loadHistory() {
 function statusOf(account: Account): CheckinStatusInfo | undefined {
   return statusMap.value.get(account.id);
 }
+
+const recordStatusLabels: Record<CheckinRecord["status"], string> = {
+  success: "成功",
+  failed: "失败",
+  skipped: "已跳过",
+};
 </script>
 
 <template>
@@ -255,7 +261,7 @@ function statusOf(account: Account): CheckinStatusInfo | undefined {
       <button class="btn btn-primary" :disabled="preparing || selectedCount === 0" @click="executeBatch">
         ⚡ {{ preparing ? "签到中…" : `批量签到（已选 ${selectedCount}）` }}
       </button>
-      <button class="btn" :disabled="preparing" @click="prepare">准备明细</button>
+      <button class="btn" :disabled="preparing || selectedCount === 0" @click="prepare">准备明细</button>
       <button class="btn" @click="loadHistory">历史记录</button>
       <span class="muted" v-if="prepareResult">
         自动 {{ prepareResult.supported }} · 人工 {{ prepareResult.manual_required }} · 不支持
@@ -399,7 +405,7 @@ function statusOf(account: Account): CheckinStatusInfo | undefined {
             <th>平台</th>
             <th>结果</th>
             <th>方式</th>
-            <th>来源</th>
+            <th>记录时间</th>
           </tr>
         </thead>
         <tbody>
@@ -414,7 +420,7 @@ function statusOf(account: Account): CheckinStatusInfo | undefined {
                   (r.status === 'success' ? 'badge-ok' : r.status === 'failed' ? 'badge-err' : 'badge-muted')
                 "
               >
-                {{ r.status }}
+                {{ recordStatusLabels[r.status] ?? r.status }}
               </span>
             </td>
             <td>{{ r.operation_type === 'manual_confirmation' ? '人工确认' : 'API' }}</td>

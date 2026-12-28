@@ -26,6 +26,9 @@ const loading = ref(true);
 // 日志弹窗
 const logsFor = ref<TaskRecord | null>(null);
 const logs = ref<TaskLogEntry[]>([]);
+const logsLoading = ref(false);
+let logRequest = 0;
+let listRequest = 0;
 
 // —— 定时任务 ——
 const schedList = ref<ScheduledTask[]>([]);
@@ -46,6 +49,7 @@ const TASK_TYPE_LABEL: Record<string, string> = {
 };
 
 async function load() {
+  const request = ++listRequest;
   loading.value = true;
   try {
     const res = await taskList({
@@ -53,12 +57,13 @@ async function load() {
       page: page.value,
       page_size: pageSize,
     });
+    if (request !== listRequest) return;
     tasks.value = res.items;
     total.value = res.total;
   } catch (err) {
-    showError(err, "加载任务失败");
+    if (request === listRequest) showError(err, "加载任务失败");
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
 }
 
@@ -97,11 +102,17 @@ async function doRetry(t: TaskRecord) {
 }
 
 async function showLogs(t: TaskRecord) {
+  const request = ++logRequest;
   logsFor.value = t;
+  logs.value = [];
+  logsLoading.value = true;
   try {
-    logs.value = await taskGetLogs(t.id);
+    const result = await taskGetLogs(t.id);
+    if (request === logRequest) logs.value = result;
   } catch (err) {
-    showError(err, "加载任务日志失败");
+    if (request === logRequest) showError(err, "加载任务日志失败");
+  } finally {
+    if (request === logRequest) logsLoading.value = false;
   }
 }
 
@@ -199,6 +210,7 @@ function taskTypeName(t: string): string {
   const map: Record<string, string> = {
     credit_refresh: "积分刷新",
     checkin: "自动签到",
+    validate_accounts: "授权校验",
     account_validate: "授权校验",
   };
   return map[t] ?? t;
@@ -396,7 +408,8 @@ function taskTypeName(t: string): string {
   <div v-if="logsFor" class="modal-mask" @click.self="logsFor = null">
     <div class="modal" style="width: min(640px, 92vw)">
       <div class="modal-title">任务日志：{{ taskTypeName(logsFor.task_type) }}</div>
-      <div v-if="logs.length === 0" class="empty" style="padding: 20px 0">暂无日志</div>
+      <div v-if="logsLoading" class="empty" style="padding: 20px 0">加载中…</div>
+      <div v-else-if="logs.length === 0" class="empty" style="padding: 20px 0">暂无日志</div>
       <div
         v-else
         class="mono"

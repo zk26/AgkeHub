@@ -94,11 +94,17 @@ async fn run_auto_checkin_round(services: &Services, registry: &Registry) {
                     Some(rw) => format!("奖励：{rw}"),
                     None => "无奖励数据".to_string(),
                 };
+                // skipped（无可领活动/账号不适用等）是正常态，不当作签到成功
+                let (level, label) = if record.status == "skipped" {
+                    ("info", "自动签到跳过")
+                } else {
+                    ("info", "自动签到成功")
+                };
                 logger::log_event(
                     services,
-                    "info",
+                    level,
                     "checkin",
-                    &format!("自动签到成功（{}）：{}", account.account_name, msg),
+                    &format!("{label}（{}）：{}", account.account_name, msg),
                     Some(&account.platform_id),
                     Some(&account.id),
                 );

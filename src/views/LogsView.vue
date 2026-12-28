@@ -13,8 +13,10 @@ const pageSize = 50;
 const levelFilter = ref("");
 const keyword = ref("");
 const loading = ref(true);
+let listRequest = 0;
 
 async function load() {
+  const request = ++listRequest;
   loading.value = true;
   try {
     const res = await logList({
@@ -23,12 +25,13 @@ async function load() {
       page: page.value,
       page_size: pageSize,
     });
+    if (request !== listRequest) return;
     items.value = res.items;
     total.value = res.total;
   } catch (err) {
-    showError(err, "加载日志失败");
+    if (request === listRequest) showError(err, "加载日志失败");
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
 }
 
@@ -102,7 +105,7 @@ async function doExport() {
   <div v-if="loading" class="muted">加载中…</div>
   <div v-else-if="items.length === 0" class="empty">
     <div class="empty-icon">☰</div>
-    暂无日志
+    {{ levelFilter || keyword ? "没有符合条件的日志" : "暂无日志" }}
   </div>
   <div v-else class="panel" style="padding: 6px">
     <table class="table">
@@ -127,12 +130,12 @@ async function doExport() {
         </tr>
       </tbody>
     </table>
-    <div style="display: flex; justify-content: center; gap: 12px; padding: 12px">
+  </div>
+    <div v-if="!loading && (total > pageSize || page > 1)" style="display: flex; justify-content: center; gap: 12px; padding: 12px">
       <button class="btn btn-sm" :disabled="page <= 1" @click="page--; load()">上一页</button>
       <span class="muted">第 {{ page }} 页 / 共 {{ total }} 条</span>
       <button class="btn btn-sm" :disabled="page * pageSize >= total" @click="page++; load()">
         下一页
       </button>
     </div>
-  </div>
 </template>

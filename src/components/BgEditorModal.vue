@@ -125,7 +125,7 @@ function resetView() {
 const imgStyle = computed(() => {
   const { w, h } = natural.value;
   const box = boxSize.value;
-  if (!w || !h || !box.w || !box.h) return { visibility: "hidden" };
+  if (!w || !h || !box.w || !box.h) return { visibility: "hidden" as const };
   const s0 = Math.max(box.w / w, box.h / h);
   const dw = w * s0 * zoom.value;
   const dh = h * s0 * zoom.value;

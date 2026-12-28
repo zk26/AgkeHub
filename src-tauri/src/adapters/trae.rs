@@ -14,15 +14,36 @@ use crate::models::*;
 use crate::services::{http, logger, Services};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex;
 
 pub const API_BASE: &str = "https://api.trae.cn";
-/// TRAE 桌面端 Token 交换使用的 ClientID
+/// TRAE 桌面端 Token 交换使用的 ClientID（TRAE 谱系，与 SOLO 谱系 en1oxy7wnw8j9n 不交叉）
 const EXCHANGE_CLIENT_ID: &str = "ono9krqynydwx5";
+/// 签到请求体 req_source：谱系标识。TRAE 谱系 = 1，SOLO 谱系 = 2。
+/// 2026-09-04 起上游加强活动校验，body 与 token 谱系不匹配（含空 body）时 claim 被 9074 拒绝；
+/// status 只读不受校验。来源：trae-signin-gui / magpie 实测。
+const CHECKIN_REQ_SOURCE: i64 = 1;
 /// 桌面端版本号（x-app-version / UA 与真实客户端保持一致）。
 /// 开源社区实测：非客户端 UA（Bun/reqwest）会被网关风控拒成 9074/444，
 /// 设备头（x-os-version/x-app-version/x-device-type）缺失同样被拒。
 const IDE_VERSION: &str = "1.107.1";
+
+/// TRAE 会话/交换接口全局串行锁：批量任务并发时段（多账号同时签到/查状态/续期）
+/// 易触发网关 444 风控（X-TT-System-Error: 3 Access Denied），压成串行可规避。
+fn trae_api_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 网关级风控/限流错误可退避重试（444 WAF / 429）；9074 设备号被拒不重试
+fn is_risk_control_retryable(e: &AgError) -> bool {
+    if e.code != ErrorCode::RateLimited {
+        return false;
+    }
+    let m = e.message.as_str();
+    m.contains("444") || m.contains("429") || m.contains("风控") || m.contains("频繁")
+}
 
 /// 解析 JWT payload（不验签，仅提取身份声明；非 JWT 时返回 None）
 fn jwt_claims(token: &str) -> Option<serde_json::Value> {
@@ -155,7 +176,8 @@ impl TraeAdapter {
         digits
     }
 
-    /// 指定请求头的 POST（签到链路使用账号专属设备号）
+    /// 指定请求头的 POST（签到链路使用账号专属设备号）。
+    /// 全局串行 + 444/429 风控退避重试（最多 3 次）。
     async fn session_post_headers(
         &self,
         account_id: &str,
@@ -164,27 +186,49 @@ impl TraeAdapter {
         headers: Vec<(String, String)>,
     ) -> AgResult<Value> {
         let url = format!("{API_BASE}{path}");
-        let resp: Value = http::post_json(
-            &self.services,
-            &url,
-            &headers,
-            body,
-            "trae",
-        )
-        .await?;
-        self.check_body_code(&resp).map_err(|e| {
-            let e = e.with_platform("trae").with_account(account_id);
-            logger::log_event(
-                &self.services,
-                "warn",
-                "adapter",
-                &format!("TRAE 接口 {path} 返回异常：{e}"),
-                Some("trae"),
-                Some(account_id),
-            );
-            e
-        })?;
-        Ok(resp)
+        let _guard = trae_api_lock().lock().await;
+        let mut attempt = 0u32;
+        loop {
+            if attempt > 0 {
+                // 退避：1.2s、3.6s + 抖动，避免整点批量撞进风控窗
+                let backoff_ms = 1200u64 * 3u64.pow(attempt - 1) + (attempt as u64 * 173) % 400;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+            let result = http::post_json::<Value>(&self.services, &url, &headers, body, "trae").await;
+            let mapped = match result {
+                Ok(resp) => self
+                    .check_body_code(&resp)
+                    .map(|_| resp)
+                    .map_err(|e| e.with_platform("trae").with_account(account_id)),
+                Err(e) => Err(e.with_platform("trae").with_account(account_id)),
+            };
+            match mapped {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    if is_risk_control_retryable(&e) && attempt < 2 {
+                        logger::log_event(
+                            &self.services,
+                            "warn",
+                            "adapter",
+                            &format!("TRAE 接口 {path} 触发风控/限流，退避后重试：{}", e.message),
+                            Some("trae"),
+                            Some(account_id),
+                        );
+                        attempt += 1;
+                        continue;
+                    }
+                    logger::log_event(
+                        &self.services,
+                        "warn",
+                        "adapter",
+                        &format!("TRAE 接口 {path} 返回异常：{e}"),
+                        Some("trae"),
+                        Some(account_id),
+                    );
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// TRAE 以 HTTP 200 + body code 表达限流 / 风控 / 凭据失效
@@ -241,7 +285,7 @@ impl TraeAdapter {
         Ok(())
     }
 
-    /// 用 RefreshToken 完成一轮 Token 交换
+    /// 用 RefreshToken 完成一轮 Token 交换（同样走串行锁，避免批量续期触发 444）
     async fn exchange_once(&self, refresh_token: &str, user_id: Option<&str>) -> AgResult<Value> {
         let url = format!("{API_BASE}/cloudide/api/v3/trae/oauth/ExchangeToken");
         let body = serde_json::json!({
@@ -250,23 +294,44 @@ impl TraeAdapter {
             "ClientSecret": "-",
             "UserID": user_id.unwrap_or(""),
         });
-        let resp = self
-            .services
-            .http
-            .post(&url)
-            .header("User-Agent", format!("Trae/{IDE_VERSION}"))
-            .header("Accept", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AgError::from(e).with_platform("trae"))?;
-        let resp = http::ensure_ok(&self.services, resp, "trae").await?;
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AgError::new(ErrorCode::InvalidResponse, format!("交换响应解析失败：{e}")))?;
-        self.check_body_code(&v)?;
-        Ok(v)
+        let _guard = trae_api_lock().lock().await;
+        let mut attempt = 0u32;
+        loop {
+            if attempt > 0 {
+                let backoff_ms = 1200u64 * 3u64.pow(attempt - 1) + (attempt as u64 * 173) % 400;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+            let result = async {
+                let resp = self
+                    .services
+                    .http
+                    .post(&url)
+                    .header("User-Agent", format!("Trae/{IDE_VERSION}"))
+                    .header("Accept", "application/json")
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| AgError::from(e).with_platform("trae"))?;
+                let resp = http::ensure_ok(&self.services, resp, "trae").await?;
+                let v: Value = resp.json().await.map_err(|e| {
+                    AgError::new(ErrorCode::InvalidResponse, format!("交换响应解析失败：{e}"))
+                        .with_platform("trae")
+                })?;
+                self.check_body_code(&v)?;
+                Ok(v)
+            }
+            .await;
+            match result {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    if is_risk_control_retryable(&e) && attempt < 2 {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// 执行两轮交换完成 RefreshToken 轮换，返回新 TokenBundle
@@ -660,7 +725,9 @@ impl PlatformAdapter for TraeAdapter {
                 account_id,
                 "/trae/api/v2/ug/checkin_credits/claim",
                 &bundle,
-                &serde_json::json!({}),
+                // body 必须带 req_source（谱系标识）：2026-09 起空 body 的 claim 被 9074 拒绝；
+                // token 来自 TRAE 桌面端谱系 → req_source=1。status 只读接口不受校验
+                &serde_json::json!({ "req_source": CHECKIN_REQ_SOURCE }),
                 true,
             )
             .await?;

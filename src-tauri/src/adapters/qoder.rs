@@ -474,16 +474,32 @@ impl PlatformAdapter for QoderAdapter {
     async fn execute_checkin(&self, account_id: &str) -> AgResult<CheckinRecord> {
         let bundle = self.load_token(account_id)?;
         let campaigns = self.fetch_campaigns(account_id, &bundle).await?;
-        let target = campaigns
-            .iter()
-            .find(|c| Self::is_claimable(c))
-            .ok_or_else(|| {
-                AgError::user_action(
-                    "当前没有可领取的 Qoder 活动（CLAIMABLE）。轮次每天北京时间 10:00 切换。",
-                )
-                .with_platform("qoder")
-                .with_account(account_id)
-            })?;
+        let target = match campaigns.iter().find(|c| Self::is_claimable(c)) {
+            Some(t) => t,
+            None => {
+                // 无可领活动是正常业务态（已领完/本轮无活动），记为跳过而非失败
+                logger::log_event(
+                    &self.services,
+                    "info",
+                    "checkin",
+                    "Qoder 当前没有可领取的活动（CLAIMABLE），本轮跳过。轮次每天北京时间 10:00 切换",
+                    Some("qoder"),
+                    Some(account_id),
+                );
+                return Ok(CheckinRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    account_id: account_id.to_string(),
+                    platform_id: "qoder".to_string(),
+                    checkin_date: today_date(),
+                    status: "skipped".to_string(),
+                    reward: Some("当前没有可领取的活动（CLAIMABLE）".to_string()),
+                    operation_type: CHECKIN_OP_API.to_string(),
+                    verified: true,
+                    source: "platform_api".to_string(),
+                    created_at: now_rfc3339(),
+                });
+            }
+        };
         let cid = Self::campaign_id(target).ok_or_else(|| {
             AgError::new(ErrorCode::InvalidResponse, "活动缺少 id")
                 .with_platform("qoder")
