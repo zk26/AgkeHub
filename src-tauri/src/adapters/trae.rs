@@ -27,11 +27,12 @@ const CHECKIN_REQ_SOURCE: i64 = 1;
 /// 桌面端版本号（x-app-version / UA 与真实客户端保持一致）。
 /// 开源社区实测：非客户端 UA（Bun/reqwest）会被网关风控拒成 9074/444，
 /// 设备头（x-os-version/x-app-version/x-device-type）缺失同样被拒。
-const IDE_VERSION: &str = "1.107.1";
+pub(crate) const IDE_VERSION: &str = "1.107.1";
 
 /// TRAE 会话/交换接口全局串行锁：批量任务并发时段（多账号同时签到/查状态/续期）
 /// 易触发网关 444 风控（X-TT-System-Error: 3 Access Denied），压成串行可规避。
-fn trae_api_lock() -> &'static Mutex<()> {
+/// 网页登录兑换/设备证明续期（trae_oauth）共用同一把锁。
+pub(crate) fn trae_api_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -78,7 +79,7 @@ fn claim_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
 /// 从 Token 的 JWT 声明提取用户 ID。
 /// 粘贴 Token 账号常缺 user_id → x-user-id 头缺失、RefreshToken 交换 UserID 为空，
 /// 是“非桌面登录账号接口签到 401”的根因，这里自动补全。
-fn jwt_user_id(token: &str) -> Option<String> {
+pub(crate) fn jwt_user_id(token: &str) -> Option<String> {
     let c = jwt_claims(token)?;
     claim_str(
         &c,
@@ -334,7 +335,9 @@ impl TraeAdapter {
         }
     }
 
-    /// 执行两轮交换完成 RefreshToken 轮换，返回新 TokenBundle
+    /// 执行 Token 轮换，返回新 TokenBundle。
+    /// 网页登录账号（保存了虚拟设备私钥）走新版端点 + 设备证明续期；
+    /// 桌面端导入/粘贴 Token 账号保持原有两轮交换。
     async fn rotate_token(&self, bundle: &TokenBundle) -> AgResult<TokenBundle> {
         let refresh = bundle
             .refresh_token
@@ -352,6 +355,16 @@ impl TraeAdapter {
             .or_else(|| bundle.extra_str("user_id"))
             .or_else(|| jwt_user_id(&bundle.access_token))
             .or_else(|| bundle.refresh_token.as_deref().and_then(jwt_user_id));
+        if let Some(device) = super::trae_oauth::VirtualDevice::from_bundle(bundle) {
+            // 网页登录账号：Token 归 AgkeHub 所有，设备证明续期不依赖桌面端登录态
+            //（exchange_with_proof 未返回新 refreshToken 时沿用旧值）
+            let (access, new_refresh) =
+                super::trae_oauth::exchange_with_proof(&self.services, &refresh, &device).await?;
+            let mut new_bundle = TokenBundle::new(access).with_refresh(new_refresh);
+            new_bundle.open_id = user_id;
+            new_bundle.extra = bundle.extra.clone();
+            return Ok(new_bundle);
+        }
         // 第一轮：换取中间凭据
         let first = self.exchange_once(&refresh, user_id.as_deref()).await?;
         let mid_refresh = first
@@ -488,7 +501,9 @@ impl PlatformAdapter for TraeAdapter {
         PlatformInfo {
             platform_id: "trae".into(),
             platform_name: "TRAE 个人版".into(),
-            description: "TRAE 个人账号：每日签到、积分余额查询。凭据来自桌面端导入或手动粘贴 Token。".into(),
+            description: "TRAE 个人账号：每日签到、积分余额查询。推荐用「网页登录」\
+             （Token 归本应用所有 + 虚拟设备自动续期，换号不再过期）；也支持桌面端导入、粘贴 Token。"
+                .into(),
             homepage_url: "https://www.trae.cn".into(),
             official_checkin_url: Some("https://www.trae.cn".into()),
             requires_config: false,
@@ -508,14 +523,36 @@ impl PlatformAdapter for TraeAdapter {
     }
 
     fn login_methods(&self) -> Vec<String> {
-        vec!["desktop_import".to_string(), "token_paste".to_string()]
+        // 网页登录（qr 复用现有「打开登录页并等待」UI）排在首位并作默认：
+        // Token 归 AgkeHub 所有 + 虚拟设备续期，是「换号即过期」的根治方案
+        vec!["qr".to_string(), "desktop_import".to_string(), "token_paste".to_string()]
     }
 
-    async fn authorize(&self, _account_id: &str) -> AgResult<AuthStart> {
-        Err(AgError::user_action(
-            "TRAE 个人版无公开网页授权流程。请使用「桌面端导入」或「粘贴 Token」方式登录。",
-        )
-        .with_platform("trae"))
+    /// 发起网页 OAuth 登录：生成虚拟设备 + PKCE 授权 URL，后台等回调并兑换
+    async fn authorize(&self, account_id: &str) -> AgResult<AuthStart> {
+        let login = super::trae_oauth::WebLogin::start()?;
+        let auth_url = login.auth_url.clone();
+        let svc = Arc::clone(&self.services);
+        let aid = account_id.to_string();
+        let fut = super::trae_oauth::web_login_task(svc, aid, login);
+        self.services.tasks.spawn(
+            &self.services,
+            "web_login",
+            Some("trae".to_string()),
+            Some(account_id.to_string()),
+            serde_json::json!({ "mode": "web_oauth", "port": super::trae_oauth::CALLBACK_PORT }),
+            fut,
+        )?;
+        Ok(AuthStart {
+            auth_url,
+            redirect_uri: format!(
+                "http://127.0.0.1:{}{}",
+                super::trae_oauth::CALLBACK_PORT,
+                "/authorize"
+            ),
+            state: String::new(),
+            expires_in_seconds: 300,
+        })
     }
 
     async fn apply_credentials(

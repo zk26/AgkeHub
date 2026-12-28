@@ -6,6 +6,7 @@
 pub mod qoder;
 pub mod trae;
 pub mod trae_enterprise;
+pub mod trae_oauth;
 pub mod workbuddy;
 
 use crate::error::{AgError, AgResult};

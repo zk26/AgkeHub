@@ -227,6 +227,11 @@ function hasMethod(m: string): boolean {
   return selectedPlatform.value?.login_methods?.includes(m) ?? false;
 }
 
+// 登录方式按钮文案：TRAE 走官网网页授权（非扫码），WorkBuddy 是扫码
+function qrMethodLabel(): string {
+  return form.value.platform_id === "trae" ? "网页登录" : "扫码登录";
+}
+
 function platformName(id: string): string {
   return platforms.value.find((p) => p.platform_id === id)?.platform_name ?? id;
 }
@@ -259,7 +264,7 @@ onMounted(async () => {
       authorizing.value = null;
     }
     if (payload.ok) {
-      pushToast("success", `扫码登录成功：${name}`);
+      pushToast("success", `授权登录成功：${name}`);
     } else {
       pushToast("error", `授权失败：${name}`);
     }
@@ -306,8 +311,8 @@ function onPlatformChange() {
 async function closeAdd() {
   if (qrWaiting.value) {
     const ok = await appConfirm({
-      title: "扫码未完成",
-      message: "扫码登录尚未完成，确认关闭？关闭后请删除该账号再重新添加。",
+      title: "登录未完成",
+      message: "网页授权尚未完成，确认关闭？关闭后请删除该账号再重新添加。",
       danger: true,
       confirmText: "关闭",
     });
@@ -422,18 +427,18 @@ async function submitQr() {
       platform_id: form.value.platform_id,
       account_name: form.value.account_name.trim(),
       group_id: form.value.group_id || null,
-      note: "扫码登录",
+      note: qrMethodLabel(),
     });
     const start = await accountAuthorize(account.id);
     qrWaiting.value = true;
     await openUrl(start.auth_url);
-    pushToast("info", "已打开授权页，请在浏览器中扫码并确认");
+    pushToast("info", "已打开授权页，请在浏览器完成登录并确认");
     await load();
   } catch (err) {
     qrWaiting.value = false;
     const e = err as { message?: string };
-    scanError.value = e?.message ?? "发起扫码登录失败";
-    showError(err, "发起扫码登录失败");
+    scanError.value = e?.message ?? "发起网页登录失败";
+    showError(err, "发起网页登录失败");
   } finally {
     applying.value = false;
   }
@@ -926,7 +931,7 @@ async function onBatchAction(key: string) {
           :class="method === 'qr' ? 'btn-primary' : ''"
           @click="method = 'qr'"
         >
-          扫码登录
+          {{ qrMethodLabel() }}
         </button>
         <button
           v-if="hasMethod('token_paste')"
@@ -964,17 +969,17 @@ async function onBatchAction(key: string) {
       </div>
     </template>
 
-    <!-- 扫码登录 -->
+    <!-- 扫码登录 / 网页登录 -->
     <template v-else-if="method === 'qr'">
       <p class="muted" style="margin-bottom: 10px">
-        点击下方按钮后会在浏览器打开平台登录页，请用平台 App
-        扫码并确认。授权完成后本窗口会自动收到结果。
+        点击下方按钮后会在浏览器打开平台登录页，完成登录确认（扫码或账号验证）。
+        授权完成后本窗口会自动收到结果。
       </p>
       <div v-if="scanError" class="badge badge-err" style="display: block; white-space: normal; line-height: 1.6; padding: 8px 12px; margin-bottom: 10px">
         {{ scanError }}
       </div>
       <div v-if="qrWaiting" class="badge badge-warn">
-        等待扫码确认中… 请在浏览器完成授权，完成后会自动关闭本窗口。
+        等待授权确认中… 请在浏览器完成登录，完成后会自动关闭本窗口。
       </div>
       <div class="modal-actions">
         <button class="btn" @click="closeAdd">取消</button>
