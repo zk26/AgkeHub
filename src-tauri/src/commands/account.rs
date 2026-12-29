@@ -275,22 +275,58 @@ pub async fn account_import_desktop(
         }
         match adapter.apply_credentials(&account.id, &cred.credentials).await {
             Ok(outcome) => {
-                account.auth_status = outcome.auth_status;
-                account.platform_account_id = outcome.platform_account_id;
-                if let Some(n) = outcome.nickname {
-                    account.nickname = Some(n);
+                // 二次导入覆盖：若存在同 platform_account_id 的失效旧账号，迁移到旧账号保持积分历史连续
+                let mut target = account.clone();
+                let mut placeholder_id: Option<String> = None;
+                if let Some(paid) = &outcome.platform_account_id {
+                    let filter = AccountFilter {
+                        platform_id: Some(platform_id.clone()),
+                        group_id: None,
+                        auth_status: None,
+                        enabled: None,
+                        keyword: None,
+                    };
+                    if let Ok(existing) = state.services.db.list_accounts(&filter) {
+                        for old in existing {
+                            if old.id != account.id
+                                && old.platform_account_id.as_deref() == Some(paid.as_str())
+                                && old.auth_status != AuthStatus::Authorized
+                            {
+                                if let Ok(Some(bundle)) =
+                                    state.services.creds.load_token(&account.id)
+                                {
+                                    let _ = state.services.creds.save_token(&old.id, &bundle);
+                                }
+                                target = old;
+                                target.account_name = account.account_name.clone();
+                                target.group_id = account.group_id.clone();
+                                target.note = account.note.clone();
+                                placeholder_id = Some(account.id.clone());
+                                break;
+                            }
+                        }
+                    }
                 }
-                account.updated_at = now_rfc3339();
-                state.services.db.update_account(&account)?;
+                target.auth_status = outcome.auth_status;
+                target.platform_account_id = outcome.platform_account_id;
+                if let Some(n) = outcome.nickname {
+                    target.nickname = Some(n);
+                }
+                target.updated_at = now_rfc3339();
+                state.services.db.update_account(&target)?;
+                if let Some(pid) = placeholder_id {
+                    let _ = state.services.db.delete_account(&pid);
+                    let _ = state.services.creds.delete_token(&pid);
+                }
                 logger::log_event(
                     &state.services,
                     "info",
                     "account",
-                    &format!("账号 {} 已从桌面端凭据导入", account.account_name),
+                    &format!("账号 {} 已从桌面端凭据导入", target.account_name),
                     Some(&platform_id),
-                    Some(&account.id),
+                    Some(&target.id),
                 );
-                imported.push(account);
+                imported.push(target);
             }
             Err(e) => {
                 // 导入失败：回滚占位账号与凭据，避免留下空壳记录
@@ -325,15 +361,61 @@ pub async fn account_apply_token(
         return Err(AgError::unsupported(&account.platform_id, "手动粘贴凭据"));
     }
     let outcome = adapter.apply_credentials(&account_id, &credentials).await?;
+    // 二次导入覆盖：若存在同 platform_account_id 的失效旧账号，迁移到旧账号（保留积分历史）并删除新建占位号
+    let mut final_outcome = outcome;
+    if let Some(paid) = &final_outcome.platform_account_id {
+        let filter = AccountFilter {
+            platform_id: Some(account.platform_id.clone()),
+            group_id: None,
+            auth_status: None,
+            enabled: None,
+            keyword: None,
+        };
+        if let Ok(existing) = svc.db.list_accounts(&filter) {
+            for old in existing {
+                if old.id != account_id
+                    && old.platform_account_id.as_deref() == Some(paid.as_str())
+                    && old.auth_status != AuthStatus::Authorized
+                {
+                    // 将新凭据迁移到旧账号
+                    if let Ok(Some(bundle)) = svc.creds.load_token(&account_id) {
+                        let _ = svc.creds.save_token(&old.id, &bundle);
+                    }
+                    let mut target = old;
+                    target.auth_status = final_outcome.auth_status.clone();
+                    target.platform_account_id = final_outcome.platform_account_id.clone();
+                    if let Some(n) = &final_outcome.nickname {
+                        target.nickname = Some(n.clone());
+                    }
+                    target.last_verified_at = Some(now_rfc3339());
+                    target.updated_at = now_rfc3339();
+                    let _ = svc.db.update_account(&target);
+                    // 删除新建的占位账号
+                    let _ = svc.creds.delete_token(&account_id);
+                    let _ = svc.db.delete_account(&account_id);
+                    logger::log_event(
+                        &svc,
+                        "info",
+                        "account",
+                        &format!("二次导入覆盖：已更新旧账号 {}", target.account_name),
+                        Some(&account.platform_id),
+                        Some(&target.id),
+                    );
+                    final_outcome.account_id = target.id;
+                    break;
+                }
+            }
+        }
+    }
     logger::log_event(
         &svc,
         "info",
         "auth",
         &format!("账号 {} 已应用粘贴凭据", account.account_name),
         Some(&account.platform_id),
-        Some(&account_id),
+        Some(&final_outcome.account_id),
     );
-    Ok(ApiResponse::ok(outcome))
+    Ok(ApiResponse::ok(final_outcome))
 }
 
 // ============ 分组 ============

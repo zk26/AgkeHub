@@ -327,13 +327,13 @@ pub struct CreditHistoryPage {
     pub total: i64,
 }
 
-/// 积分趋势（折线图数据）：近 N 天总剩余余额（递减）+ 每账号累计消耗（递增）
+/// 积分趋势（折线图数据）：近 N 天总可用余额 + 每账号可用余额（均为 available_credits）
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CreditTrendSeries {
     pub account_id: String,
     pub platform_id: String,
-    /// 每账号累计消耗（used_credits，逐日递增）；与 days 等长，当天无记录为 null
+    /// 每账号可用额度（available_credits）；与 days 等长，当天无记录为 null
     pub values: Vec<Option<f64>>,
 }
 
@@ -341,7 +341,7 @@ pub struct CreditTrendSeries {
 #[serde(rename_all = "snake_case")]
 pub struct CreditTrend {
     pub days: Vec<String>,
-    /// 全部账号剩余可用之和（余额被消耗，逐日递减）；当天有任一记录即有值
+    /// 全部账号剩余可用之和；当天有任一记录即有值
     pub total: Vec<Option<f64>>,
     pub series: Vec<CreditTrendSeries>,
 }
@@ -382,13 +382,13 @@ pub fn credit_trend(
         if let Some(entries) = entries {
             // day 即循环变量，position 理论上必命中；防御化避免任何日期错位时 panic 跨命令
             if let Some(pos) = day_list.iter().position(|d| d == day) {
-                for (aid, _, avail, used) in entries {
-                    // 各账号线 = 当天累计消耗（used_credits，随使用递增）
-                    if let Some(u) = used {
+                for (aid, _, avail, _used) in entries {
+                    // 各账号线 = 当天可用额度（available_credits）
+                    if let Some(v) = avail {
                         let s = series_map
                             .entry(aid)
                             .or_insert_with(|| vec![None; day_list.len()]);
-                        s[pos] = Some(*u);
+                        s[pos] = Some(*v);
                     }
                     // 总量线 = 当天各账号剩余可用之和（余额被消耗，递减）
                     if let Some(v) = avail {

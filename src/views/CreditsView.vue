@@ -30,10 +30,14 @@ const withCredit = computed(() => accounts.value);
 async function load() {
   loading.value = true;
   try {
-    const [a, s] = await Promise.all([accountList(), creditStatistics()]);
+    // 先加载账号列表，立即渲染
+    const a = await accountList();
     accounts.value = a;
-    stats.value = s;
-    // 读取每个账号的积分缓存（不触发网络刷新）
+    loading.value = false;
+    // 后台并行加载统计与各账号积分缓存
+    const s = await creditStatistics().catch(() => null);
+    if (s) stats.value = s;
+    // 逐账号渐进填充积分（不触发网络刷新）
     const results = await Promise.allSettled(
       a.map((acc) => creditGet(acc.id, false)),
     );
@@ -44,7 +48,6 @@ async function load() {
     credits.value = map;
   } catch (err) {
     showError(err, "加载积分数据失败");
-  } finally {
     loading.value = false;
   }
 }

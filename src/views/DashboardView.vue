@@ -92,18 +92,20 @@ watch(checkinTick, () => {
 });
 
 /** 趋势图系列数据（ECharts：图例带头像，点击名字/头像只看该线）。
- * 已删除账号标记 deleted，由 TrendChart 聚合成单个「已删除账号」图例 */
+ * 已删除账号不再显示（二次导入覆盖后旧记录会迁移复用，不会残留「已删账号」） */
 const trendSeries = computed(() =>
-  (trend.value?.series ?? []).map((s) => {
-    const acc = accounts.value.find((a) => a.id === s.account_id);
-    return {
-      accountId: s.account_id,
-      platformId: s.platform_id,
-      name: acc ? acc.account_name : "已删账号",
-      deleted: !acc,
-      values: s.values,
-    };
-  }),
+  (trend.value?.series ?? [])
+    .map((s) => {
+      const acc = accounts.value.find((a) => a.id === s.account_id);
+      return {
+        accountId: s.account_id,
+        platformId: s.platform_id,
+        name: acc ? acc.account_name : "",
+        deleted: !acc,
+        values: s.values,
+      };
+    })
+    .filter((s) => !s.deleted),
 );
 
 /** 趋势图是否有可信数据点 */
@@ -509,7 +511,7 @@ onUnmounted(stopAutoQuery);
     <div class="panel" style="margin-top: 16px">
       <div class="panel-title">
         <span>积分趋势</span>
-        <span class="muted" style="margin-left: auto">近 14 天 · 当天居中 · 总剩余递减 / 消耗递增 · {{ stats?.unit ?? "credits" }}</span>
+        <span class="muted" style="margin-left: auto">近 14 天 · 当天居中 · 可用额度 · {{ stats?.unit ?? "credits" }}</span>
       </div>
       <div v-if="!hasTrendData" class="empty" style="padding: 24px 0">
         <div class="empty-icon">↗</div>

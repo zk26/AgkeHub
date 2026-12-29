@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
 import Modal from "./Modal.vue";
+import PlatformLogo from "./PlatformLogo.vue";
 
 /// 背景图编辑弹窗：平移缩放裁剪 + 实时预览 + 字体色 / 卡片颜色 / 卡片透明度 / 背景遮罩。
 /// 预览与实际面板所见即所得：
@@ -242,8 +243,8 @@ async function save() {
             <div class="mock-sec">
               <i /> <span :style="subStyle">平台账号积分</span>
             </div>
-            <div v-for="(r, i) in [['教育号', '0 credits'], ['小号', '615 credits'], ['小小号', '6.19 credits']]" :key="i" class="mock-row" :style="cardStyle">
-              <span class="mock-dot" />
+            <div v-for="(r, i) in [['教育号', '0 credits', 'workbuddy'], ['小号', '615 credits', 'workbuddy'], ['小小号', '6.19 credits', 'workbuddy']]" :key="i" class="mock-row" :style="cardStyle">
+              <PlatformLogo :platform-id="r[2]" :name="r[0]" :size="16" />
               <span class="mock-name" :style="textStyle">{{ r[0] }}</span>
               <span class="mock-val">{{ r[1] }}</span>
             </div>
@@ -298,8 +299,9 @@ async function save() {
             <div class="mock-sec mock-sec-list">
               <i /> <span :style="subStyle">账号列表（共 3 个）</span>
             </div>
-            <div v-for="(r, i) in [['小号', '615'], ['小小号', '6.19']]" :key="'b' + i" class="mock-row" :style="cardStyle">
-              <span class="mock-dot" />
+            <div v-for="(r, i) in [['小号', '615', 'workbuddy'], ['小小号', '6.19', 'workbuddy']]" :key="'b' + i" class="mock-row" :style="cardStyle">
+              <span class="mock-dot mock-dot-status" />
+              <PlatformLogo :platform-id="r[2]" :name="r[0]" :size="18" />
               <span class="mock-name" :style="textStyle">{{ r[0] }}</span>
               <span class="mock-name mock-row-val" :style="textStyle">{{ r[1] }}</span>
             </div>
@@ -477,6 +479,11 @@ async function save() {
 }
 .mock-dot-dim {
   background: linear-gradient(135deg, #8a8f9c, #5b6070);
+}
+.mock-dot-status {
+  width: 6px;
+  height: 6px;
+  background: var(--accent, #d07fff);
 }
 .mock-name {
   overflow: hidden;

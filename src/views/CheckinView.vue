@@ -62,9 +62,9 @@ const statusMap = computed(() => {
 async function load() {
   loading.value = true;
   try {
-    const [a, s] = await Promise.all([accountList({ enabled: true }), checkinGetAllStatus()]);
+    // 先加载账号列表，立即渲染
+    const a = await accountList({ enabled: true });
     accounts.value = a;
-    statuses.value = s;
     // 恢复用户勾选（与当前账号取交集；首次使用默认全选）
     let saved: string[] | null = null;
     try {
@@ -78,9 +78,11 @@ async function load() {
     } else {
       selected.value = new Set(a.map((x) => x.id));
     }
+    loading.value = false;
+    // 后台加载签到状态
+    statuses.value = await checkinGetAllStatus();
   } catch (err) {
     showError(err, "加载签到状态失败");
-  } finally {
     loading.value = false;
   }
 }

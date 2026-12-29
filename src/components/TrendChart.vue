@@ -1,4 +1,4 @@
-<!-- 积分趋势折线图（ECharts）：总量线递减 / 账号消耗线递增，当天居中，图例带头像可点击聚焦单线 -->
+<!-- 积分趋势折线图（ECharts）：各账号可用额度，当天居中，图例带头像可点击聚焦单线 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as echarts from "echarts/core";
@@ -342,50 +342,57 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="trend-wrap">
-    <!-- 图例：头像 + 名字，点击只看该线，再点恢复全部；已删除账号聚合在最后，点击展开 -->
+    <!-- 图例：头像 + 名字 + 颜色点，点击只看该线，再点恢复全部；已删除账号聚合在最后，气泡展开 -->
     <div class="trend-legend">
-      <button
-        v-for="it in legendItems"
-        :key="it.key"
-        type="button"
-        class="legend-item"
-        :class="{
-          dim: focused !== null && focused !== it.key,
-          on: focused === it.key || (it.key === '__deleted__' && deletedExpanded),
-        }"
-        :title="
-          it.key === '__deleted__'
-            ? deletedExpanded
-              ? '点击收起已删除账号'
-              : '点击展开已删除账号'
-            : focused === it.key
-              ? '点击恢复全部'
-              : '点击只看这条线'
-        "
-        @click="it.key === '__deleted__' ? toggleDeletedExpand() : toggleFocus(it.key)"
-      >
-        <PlatformLogo :platform-id="it.platformId" :name="it.name" :size="18" />
-        <span class="legend-name">{{ it.name }}</span>
-        <span v-if="it.key === '__deleted__'" class="legend-caret">
-          {{ deletedExpanded ? "▾" : "▸" }}
-        </span>
-      </button>
-    </div>
-    <!-- 已删除账号展开列表 -->
-    <div v-if="deletedExpanded && deletedSubItems.length" class="trend-legend">
-      <button
-        v-for="sub in deletedSubItems"
-        :key="sub.key"
-        type="button"
-        class="legend-item legend-sub"
-        :class="{ dim: focused !== null && focused !== sub.key, on: focused === sub.key }"
-        :title="focused === sub.key ? '点击恢复全部' : '点击只看这条线'"
-        @click="toggleFocus(sub.key)"
-      >
-        <span class="legend-dot" :style="{ background: sub.color }" />
-        <PlatformLogo :platform-id="sub.platformId" :name="sub.name" :size="18" />
-        <span class="legend-name">{{ sub.name }}</span>
-      </button>
+      <template v-for="it in legendItems" :key="it.key">
+        <!-- 常规图例项 -->
+        <button
+          v-if="it.key !== '__deleted__'"
+          type="button"
+          class="legend-item"
+          :class="{
+            dim: focused !== null && focused !== it.key,
+            on: focused === it.key,
+          }"
+          :title="focused === it.key ? '点击恢复全部' : '点击只看这条线'"
+          @click="toggleFocus(it.key)"
+        >
+          <PlatformLogo :platform-id="it.platformId" :name="it.name" :size="18" />
+          <span class="legend-name">{{ it.name }}</span>
+          <span class="legend-dot" :style="{ background: it.color }" />
+        </button>
+        <!-- 已删除账号 + 气泡展开 -->
+        <div v-else class="legend-anchor">
+          <button
+            type="button"
+            class="legend-item"
+            :class="{ on: deletedExpanded }"
+            :title="deletedExpanded ? '点击收起已删除账号' : '点击展开已删除账号'"
+            @click="toggleDeletedExpand()"
+          >
+            <PlatformLogo :platform-id="it.platformId" :name="it.name" :size="18" />
+            <span class="legend-name">{{ it.name }}</span>
+            <span class="legend-dot" :style="{ background: it.color }" />
+            <span class="legend-caret">{{ deletedExpanded ? "▾" : "▸" }}</span>
+          </button>
+          <!-- 气泡浮层：不挤压下方图表 -->
+          <div v-if="deletedExpanded && deletedSubItems.length" class="legend-popover">
+            <button
+              v-for="sub in deletedSubItems"
+              :key="sub.key"
+              type="button"
+              class="legend-item legend-sub"
+              :class="{ dim: focused !== null && focused !== sub.key, on: focused === sub.key }"
+              :title="focused === sub.key ? '点击恢复全部' : '点击只看这条线'"
+              @click="toggleFocus(sub.key)"
+            >
+              <PlatformLogo :platform-id="sub.platformId" :name="sub.name" :size="18" />
+              <span class="legend-name">{{ sub.name }}</span>
+              <span class="legend-dot" :style="{ background: sub.color }" />
+            </button>
+          </div>
+        </div>
+      </template>
     </div>
     <div ref="boxEl" class="trend-chart"></div>
   </div>
@@ -446,6 +453,39 @@ onBeforeUnmount(() => {
   height: 8px;
   border-radius: 50%;
   flex: none;
+}
+/* 已删除账号锚点：气泡浮层定位参照 */
+.legend-anchor {
+  position: relative;
+  display: inline-flex;
+}
+/* 气泡浮层：悬浮显示，不挤压下方图表 */
+.legend-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  min-width: 220px;
+  max-width: 480px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.1));
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14);
+  animation: popIn 0.16s ease;
+}
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 .trend-chart {
   width: 100%;
