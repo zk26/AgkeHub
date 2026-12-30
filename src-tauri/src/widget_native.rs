@@ -1549,16 +1549,19 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
 
     let mut y = title_h + pad / 2;
 
-    // 卡片填充（自定义颜色/透明度在 reload 已解析）
-    let card_c = card_fill(th, st.card_color, st.card_alpha);
+    // 卡片填充（自定义颜色/透明度在 reload 已解析；半透明由 round_fill_alpha 真正透出背景）
+    let card_c = card_base(th, st.card_color);
+    let card_alpha = st.card_alpha;
 
     draw_section(
-        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th, card_c,
+        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th, card_c, card_alpha,
         "平台账号积分", &st.platform, max_p, st.scroll_p, &mut y,
+        st.text_override.unwrap_or(th.accent),
     );
     draw_section(
-        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th, card_c,
+        mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th, card_c, card_alpha,
         "AI 工具余额", &st.external, max_e, st.scroll_e, &mut y,
+        st.text_override.unwrap_or(th.accent),
     );
 
     // 更新时间（按钮区上方右侧，次要色）
@@ -1636,11 +1639,13 @@ unsafe fn draw_section(
     font_body: HFONT,
     th: &WidgetTheme,
     card_c: COLORREF,
+    card_alpha: u8,
     label: &str,
     rows: &[(String, String, String)],
     max: usize,
     offset: usize,
     y: &mut i32,
+    val_color: COLORREF,
 ) {
     // 分组标题：强调色圆点 + 文字（对应前端侧边栏的 active 圆点风格）
     let dot = scale(6, dpi);
@@ -1673,8 +1678,8 @@ unsafe fn draw_section(
     let ls = scale(16, dpi);
     for (name, val, pid) in rows.iter().skip(offset).take(shown) {
         let rr = RECT { left: pad, top: *y, right: w - pad, bottom: *y + row_h };
-        // 圆角行卡片：支持自定义颜色/不透明度（默认面板色 + 细边框）
-        round_fill(hdc, &rr, scale(6, dpi), card_c, th.border);
+        // 圆角行卡片：支持自定义颜色/不透明度（默认面板色 + 细边框），半透明真正透出背景
+        round_fill_alpha(hdc, &rr, scale(6, dpi), card_c, th.border, card_alpha);
         // 平台 logo：行卡片左端，垂直居中（外部余额行无 logo，仅留同样缩进对齐）
         if let Some(key) = logo_key(pid) {
             if let Some(bmp) = platform_logos().get(key) {
@@ -1713,7 +1718,7 @@ unsafe fn draw_section(
         let mut vr = rr;
         vr.right -= 10;
         vr.left = vr.right - scale(VALUE_COL_W, dpi);
-        text(hdc, val, &mut vr, font_body, th.accent, DT_RIGHT);
+        text(hdc, val, &mut vr, font_body, val_color, DT_RIGHT);
         *y += row_h + scale(ROW_GAP, dpi);
     }
     if rows.len() > max {
@@ -1770,12 +1775,6 @@ pub(crate) fn blend_color(fg: COLORREF, bg: COLORREF, alpha: u8) -> COLORREF {
     )
 }
 
-/// 卡片填充色：自定义颜色 + 不透明度（向主题底色混合模拟半透明），默认主题面板色
-pub(crate) fn card_fill(th: &WidgetTheme, card_color: Option<COLORREF>, card_alpha: u8) -> COLORREF {
-    let base = card_color.unwrap_or(th.panel);
-    blend_color(base, th.bg, card_alpha)
-}
-
 /// 圆角填充（填充 + 边框一体的 RoundRect，对应前端卡片观感；border 为 0 则用填充色描边即无边效果）
 pub(crate) unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORREF, border_c: COLORREF) {
     let brush = CreateSolidBrush(fill_c);
@@ -1787,6 +1786,88 @@ pub(crate) unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, fill_c: COLORRE
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(pen.into());
     let _ = DeleteObject(brush.into());
+}
+
+/// 半透明圆角卡片：用 32bpp DIB + AlphaBlend 把半透明卡片真正叠加到已绘制的背景图上，
+/// 让调低不透明度时卡片透出背景（而非预混成纯主题色）。alpha >= 255 走快速 round_fill。
+pub(crate) unsafe fn round_fill_alpha(
+    hdc: HDC,
+    r: &RECT,
+    radius: i32,
+    fill_c: COLORREF,
+    border_c: COLORREF,
+    alpha: u8,
+) {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 || alpha >= 255 {
+        round_fill(hdc, r, radius, fill_c, border_c);
+        return;
+    }
+    let rad = radius.max(1);
+    let (fr, fg, fb) = (fill_c.0 & 0xFF, (fill_c.0 >> 8) & 0xFF, (fill_c.0 >> 16) & 0xFF);
+    let (br, bg, bb) = (border_c.0 & 0xFF, (border_c.0 >> 8) & 0xFF, (border_c.0 >> 16) & 0xFF);
+    // 圆角矩形包含测试：核心矩形恒真，四角到圆心距离判断
+    let in_rr = |x: i32, y: i32, rad: i32| -> bool {
+        let cx = if x < rad { rad } else if x >= w - rad { w - rad - 1 } else { x };
+        let cy = if y < rad { rad } else if y >= h - rad { h - rad - 1 } else { y };
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= rad * rad
+    };
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            if !in_rr(x, y, rad) {
+                continue;
+            }
+            // 内缩 1px 内为填充，环带为边框（边框不透明，保持与原生观感一致）
+            let (cr, cg, cb, ca) = if !in_rr(x, y, (rad - 1).max(1)) {
+                (br, bg, bb, 255)
+            } else {
+                (fr, fg, fb, alpha)
+            };
+            let i = ((y * w + x) * 4) as usize;
+            px[i] = cb as u8;
+            px[i + 1] = cg as u8;
+            px[i + 2] = cr as u8;
+            px[i + 3] = ca as u8;
+        }
+    }
+    let hdc_screen = GetDC(None);
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbmp = CreateDIBSection(Some(hdc_screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+    ReleaseDC(None, hdc_screen);
+    let Ok(hbmp) = hbmp else { return; };
+    if bits.is_null() {
+        let _ = DeleteObject(hbmp.into());
+        return;
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+    let dc = CreateCompatibleDC(Some(hdc));
+    let old = SelectObject(dc, hbmp.into());
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = AlphaBlend(hdc, r.left, r.top, w, h, dc, 0, 0, w, h, blend);
+    SelectObject(dc, old);
+    let _ = DeleteDC(dc);
+    let _ = DeleteObject(hbmp.into());
+}
+
+/// 卡片填充基色（不预混，供 round_fill_alpha 用）：自定义颜色，默认主题面板色
+pub(crate) fn card_base(th: &WidgetTheme, card_color: Option<COLORREF>) -> COLORREF {
+    card_color.unwrap_or(th.panel)
 }
 
 pub(crate) unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: COLORREF, fmt: DRAW_TEXT_FORMAT) {

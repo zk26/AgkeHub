@@ -160,11 +160,7 @@ body {
   color: var(--text-2);
   font-size: 12px;
   text-align: center;
-  /* 可点击版本号：button 重置 */
-  background: none;
-  border: none;
-  cursor: pointer;
-  font-family: inherit;
+  /* 仅展示版本号，不可点击 */
   width: 100%;
   /* 标题与版本号同一排 */
   display: flex;

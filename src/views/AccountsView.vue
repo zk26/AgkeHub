@@ -740,7 +740,8 @@ async function onBatchAction(key: string) {
 </script>
 
 <template>
-  <div class="panel" style="margin-bottom: 16px">
+  <!-- z-index 抬升：后面表格面板的 backdrop-filter 形成层叠上下文，会把本面板里的批量操作下拉盖住 -->
+  <div class="panel" style="margin-bottom: 16px; position: relative; z-index: 10">
     <div class="actions-row" style="align-items: center">
       <button class="btn btn-primary" @click="resetForm(); showAdd = true">＋ 添加账号</button>
       <button class="btn" @click="createGroup">📁 新建分组</button>

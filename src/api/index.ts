@@ -501,6 +501,30 @@ export const externalPlatformBalances = () =>
 // ============ 桌面小组件（原生 Win32 窗口，切换走 widget_toggle） ============
 export const widgetResetSize = () => call<string>("widget_reset_size");
 
+// 背景图编辑器预览数据：悬浮窗/气泡面板当前真实渲染内容（与原生窗口同源）
+export interface PanelPreviewRow {
+  name: string;
+  value: string;
+  platform_id: string;
+}
+export interface PanelPreviewData {
+  widget_rows: PanelPreviewRow[];
+  widget_external: PanelPreviewRow[];
+  widget_updated: string;
+  bubble_rows: PanelPreviewRow[];
+  bubble_active_name: string;
+  bubble_active_pct: number;
+  bubble_available: string;
+  bubble_used: string;
+  bubble_used_pct: number;
+  bubble_checked_text: string;
+  bubble_checked_pct: number;
+  bubble_updated: string;
+  bubble_theme_follow: boolean;
+  theme_id: string;
+}
+export const panelPreviewData = () => call<PanelPreviewData>("panel_preview_data");
+
 // ============ 数据目录 ============
 export const dataDirPath = () => call<string>("data_dir_path");
 export const dataDirOpen = () => call<string>("data_dir_open");

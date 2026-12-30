@@ -82,9 +82,13 @@ fn dark_theme() -> WidgetTheme {
     }
 }
 
-/// 主题 + 用户自定义字体色覆盖（派生次要色）
+/// 主题 + 用户自定义字体色覆盖（派生次要色）。跟随模式用 widget 主题调色板，否则固定深色玻璃
 fn themed(st: &BadgeState) -> WidgetTheme {
-    let mut th = dark_theme();
+    let mut th = if st.theme_follow {
+        crate::widget_native::theme_palette(&st.theme_id)
+    } else {
+        dark_theme()
+    };
     if let Some(c) = st.text_override {
         let (r, g, b) = (c.0 & 0xFF, (c.0 >> 8) & 0xFF, (c.0 >> 16) & 0xFF);
         let dark = |x: u32| (x * 55 / 100) as u32;
@@ -94,9 +98,31 @@ fn themed(st: &BadgeState) -> WidgetTheme {
     th
 }
 
-/// 卡片填充（自定义颜色 + 不透明度）
-fn badge_card_fill(th: &WidgetTheme, st: &BadgeState) -> COLORREF {
-    crate::widget_native::card_fill(th, st.card_color, st.card_alpha)
+/// 面板细节配色：跟随主题时从调色板派生，深色玻璃模式用固定值
+/// （返回：圆环底环 / 百分比与进度条 / 进度条轨道 / 活跃行底色 / 非活跃状态点）
+fn panel_detail_colors(st: &BadgeState, th: &WidgetTheme) -> (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) {
+    if st.theme_follow {
+        (
+            th.border,
+            th.accent,
+            th.border,
+            th.panel,
+            th.sub,
+        )
+    } else {
+        (
+            COLORREF(0x2E2838),
+            CYAN,
+            COLORREF(0x3A3448),
+            COLORREF(0x403052),
+            COLORREF(0x555060),
+        )
+    }
+}
+
+/// 卡片填充基色（不预混，供 round_fill_alpha 用）：自定义颜色，默认主题面板色
+fn badge_card_base(th: &WidgetTheme, st: &BadgeState) -> COLORREF {
+    crate::widget_native::card_base(th, st.card_color)
 }
 
 /// 面板进度条青色（图三）
@@ -143,6 +169,10 @@ struct BadgeState {
     text_override: Option<COLORREF>,
     card_color: Option<COLORREF>,
     card_alpha: u8,
+    /// 气泡配色跟随应用主题（bubble.theme_follow = "1"），关闭时固定深色玻璃
+    theme_follow: bool,
+    /// 当前主题 id（跟随模式取 theme_palette 调色板）
+    theme_id: String,
 }
 
 impl Drop for BadgeState {
@@ -289,6 +319,18 @@ unsafe fn reload_appearance(st: &mut BadgeState, badge: HWND, panel: HWND) {
         .and_then(|s| s.parse().ok())
         .map(|n: u8| n.clamp(0, 255))
         .unwrap_or(255);
+    // 气泡配色跟随应用主题（关闭 = 固定深色玻璃）
+    st.theme_follow = st
+        .svc
+        .db
+        .get_setting("bubble.theme_follow")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    st.theme_id = st
+        .svc
+        .db
+        .get_setting("widget.theme")
+        .unwrap_or_else(|| "deep".to_string());
     let _ = SetLayeredWindowAttributes(badge, COLORREF(0), st.alpha, LWA_ALPHA);
     let _ = SetLayeredWindowAttributes(panel, COLORREF(0), st.alpha, LWA_ALPHA);
 
@@ -624,6 +666,8 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         text_override: None,
         card_color: None,
         card_alpha: 255,
+        theme_follow: false,
+        theme_id: "deep".to_string(),
     });
 
     // 默认位置：主屏工作区底部上方，避开任务栏与时钟
@@ -1269,12 +1313,14 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
 
     let active = active_row(st);
     let pct = active.map(percent_of).unwrap_or(0);
+    // 跟随主题时细节色从调色板派生，深色玻璃模式用固定值
+    let (ring_track_c, pct_c, bar_track_c, active_row_c, dot_off_c) = panel_detail_colors(st, &th);
 
     // ============ 左：大圆环 ============
     let ring_cx = pad + scale(95, dpi);
     let ring_cy = title_h + scale(110, dpi);
     let ring_r = scale(78, dpi);
-    let pen_bg = CreatePen(PS_SOLID, scale(9, dpi), COLORREF(0x2E2838));
+    let pen_bg = CreatePen(PS_SOLID, scale(9, dpi), ring_track_c);
     let old_pen = SelectObject(hdc, pen_bg.into());
     let _ = Ellipse(hdc, ring_cx - ring_r, ring_cy - ring_r, ring_cx + ring_r, ring_cy + ring_r);
     if pct > 0 {
@@ -1427,7 +1473,8 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     ];
     for (title_s, val_s, bar_pct) in cards {
         let rr = RECT { left: card_left, top: cy, right: card_right, bottom: cy + card_h };
-        round_fill(hdc, &rr, scale(10, dpi), badge_card_fill(&th, st), th.border);
+        // 半透明卡片真正透出背景（alpha >= 255 走快速 round_fill）
+        crate::widget_native::round_fill_alpha(hdc, &rr, scale(10, dpi), badge_card_base(&th, st), th.border, st.card_alpha);
         // 左侧小圆图标（accent 色块）
         let ic = scale(12, dpi);
         let brush = CreateSolidBrush(th.accent);
@@ -1453,7 +1500,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         t3.left = t3.right - scale(52, dpi);
         t3.top = cy + scale(8, dpi);
         t3.bottom = cy + scale(26, dpi);
-        text(hdc, &format!("{}%", bar_pct), &mut t3, st.font_small, CYAN, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &format!("{}%", bar_pct), &mut t3, st.font_small, pct_c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         // 底部进度条
         let bar_r = RECT {
             left: rr.left + scale(32, dpi),
@@ -1461,11 +1508,11 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
             right: rr.right - scale(14, dpi),
             bottom: cy + card_h - scale(8, dpi),
         };
-        fill(hdc, &bar_r, COLORREF(0x3A3448));
+        fill(hdc, &bar_r, bar_track_c);
         let bw = (bar_r.right - bar_r.left) * bar_pct.min(100) as i32 / 100;
         if bw > 0 {
             let fb = RECT { right: bar_r.left + bw, ..bar_r };
-            fill(hdc, &fb, CYAN);
+            fill(hdc, &fb, pct_c);
         }
         cy += card_h + gap;
     }
@@ -1481,7 +1528,8 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     let start = st.list_scroll.min(max_off);
     let list_h = list_head + shown as i32 * (row_h + scale(2, dpi)) + scale(10, dpi);
     let lr = RECT { left: pad, top: list_top, right: w - pad, bottom: list_top + list_h };
-    round_fill(hdc, &lr, scale(10, dpi), badge_card_fill(&th, st), th.border);
+    // 半透明列表容器真正透出背景
+    crate::widget_native::round_fill_alpha(hdc, &lr, scale(10, dpi), badge_card_base(&th, st), th.border, st.card_alpha);
     let mut hr = RECT {
         left: lr.left + scale(12, dpi),
         top: lr.top + scale(6, dpi),
@@ -1499,13 +1547,13 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
             right: lr.right - scale(8, dpi),
             bottom: ry + row_h,
         };
-        // 活跃账号行高亮（跟随卡片不透明度）
+        // 活跃账号行高亮：半透明活跃底色透出背景 + accent 描边
         if r.id == st.active_id {
-            round_fill(hdc, &rr, scale(8, dpi), crate::widget_native::blend_color(COLORREF(0x403052), th.bg, st.card_alpha), th.accent);
+            crate::widget_native::round_fill_alpha(hdc, &rr, scale(8, dpi), active_row_c, th.accent, st.card_alpha);
         }
         // 状态点：活跃 = accent 实心，否则灰
         let dot = scale(6, dpi);
-        let brush = CreateSolidBrush(if r.id == st.active_id { th.accent } else { COLORREF(0x555060) });
+        let brush = CreateSolidBrush(if r.id == st.active_id { th.accent } else { dot_off_c });
         let _ = Ellipse(hdc, rr.left + scale(8, dpi), ry + (row_h - dot) / 2, rr.left + scale(8, dpi) + dot, ry + (row_h - dot) / 2 + dot);
         let _ = DeleteObject(brush.into());
         // logo + 名字
@@ -1536,7 +1584,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         text(hdc, &r.name, &mut nr, st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let mut vr = rr;
         vr.left = vr.right - scale(84, dpi);
-        text(hdc, &balance_text(r), &mut vr, st.font_body, CYAN, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &balance_text(r), &mut vr, st.font_body, pct_c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         st.row_rects.push((r.id.clone(), rr));
         ry += row_h + scale(2, dpi);
     }
@@ -1563,7 +1611,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         fill(
             hdc,
             &RECT { left: sb_x, top: track_top, right: sb_x + sb_w, bottom: track_bottom },
-            COLORREF(0x3A3448),
+            bar_track_c,
         );
         let total = st.rows.len().max(1);
         let track_h = track_bottom - track_top;

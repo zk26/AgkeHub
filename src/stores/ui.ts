@@ -98,7 +98,7 @@ export const updateAvailable = ref(false);
 export const updateLatestVersion = ref("");
 
 /** 当前应用版本（从 tauri.conf.json 读取，避免硬编码过期） */
-export const appVersion = ref("2.0.9");
+export const appVersion = ref("2.0.10");
 
 export async function loadAppVersion() {
   try {

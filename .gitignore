@@ -12,6 +12,7 @@ release/
 # 本地工具产物
 .screenshots/
 .trae-html-share-packages/
+.codebuddy/
 
 # 日志与临时文件
 *.log

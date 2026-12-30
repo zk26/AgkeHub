@@ -14,6 +14,8 @@ import {
 } from "../api";
 import type { SettingsOverview } from "../api/types";
 import { appConfirm, pushToast, showError } from "../stores/ui";
+import type { PanelPreviewData } from "../api";
+import { panelPreviewData } from "../api";
 import { useTheme, THEMES } from "../stores/theme";
 import BgEditorModal from "../components/BgEditorModal.vue";
 
@@ -111,6 +113,7 @@ function defaultFor(key: string): string {
     "bubble.height": "42",
     "bubble.content": "balance_pct",
     "bubble.topmost": "1",
+    "bubble.theme_follow": "0",
   };
   return map[key] ?? "";
 }
@@ -238,6 +241,12 @@ async function onBgFile(e: Event, key: string) {
       reader.readAsDataURL(file);
     });
     // 选图后进编辑弹窗：裁剪取景 / 预览 / 字体色 / 卡片颜色与透明度
+    // 先拉取面板当前真实渲染数据，预览 1:1（失败则退回示例数据）
+    try {
+      panelPreview.value = await panelPreviewData();
+    } catch {
+      panelPreview.value = null;
+    }
     bgEditor.value = {
       target: key.startsWith("widget") ? "widget" : "bubble",
       img: dataUrl,
@@ -251,6 +260,8 @@ async function onBgFile(e: Event, key: string) {
 
 // —— 背景图编辑弹窗 ——
 const bgEditor = ref<{ target: "widget" | "bubble"; img: string } | null>(null);
+/// 面板真实渲染数据（编辑器预览 1:1 用）
+const panelPreview = ref<PanelPreviewData | null>(null);
 
 /// 预览框宽高比 = 实际面板当前宽/高（所见即所得）：
 /// 气泡详情面板固定 430×560；小插件按 widget.size（逻辑像素，空 = 默认 296×425）
@@ -557,6 +568,17 @@ async function openDataDir() {
           </select>
         </div>
         <div class="field">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer">
+            <input
+              type="checkbox"
+              style="margin: 0"
+              :checked="currentSetting('bubble.theme_follow') === '1'"
+              @change="(e: Event) => saveSetting('bubble.theme_follow', (e.target as HTMLInputElement).checked ? '1' : '0')"
+            />
+            面板配色跟随应用主题（关闭 = 固定深色玻璃）
+          </label>
+        </div>
+        <div class="field">
           <label>窗口置顶</label>
           <select
             class="input"
@@ -819,6 +841,7 @@ async function openDataDir() {
       :text-color="settingValue(bgEditor.target === 'widget' ? 'widget.text_color' : 'bubble.text_color')"
       :card-color="settingValue(bgEditor.target === 'widget' ? 'widget.card_color' : 'bubble.card_color')"
       :card-alpha="Number(settingValue(bgEditor.target === 'widget' ? 'widget.card_alpha' : 'bubble.card_alpha') || 255)"
+      :preview="panelPreview"
       @apply="applyBgEditor"
       @close="bgEditor = null"
     />

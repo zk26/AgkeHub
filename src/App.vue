@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { useRoute } from "vue-router";
 import { invoke } from "@tauri-apps/api/core";
 import { onOauthCallback, onCheckinUpdated, accountAuthorizationCallback } from "./api";
 import { pushToast, showError, useToasts, bumpCheckin, setUpdateState, updateAvailable, updateLatestVersion, appVersion } from "./stores/ui";
@@ -9,7 +9,6 @@ import Illustration from "./components/Illustration.vue";
 import ConfirmHost from "./components/ConfirmHost.vue";
 
 const route = useRoute();
-const router = useRouter();
 const toasts = useToasts();
 // 应用并恢复主题（body[data-theme]）
 useTheme();
@@ -75,12 +74,6 @@ onMounted(async () => {
   }, 3000);
 });
 
-/** 点击侧栏版本号 → 跳关于页检查更新 */
-function goAbout() {
-  if (route.path === "/about") return;
-  void router.push("/about");
-}
-
 onUnmounted(() => {
   unlisten.value?.();
 });
@@ -112,13 +105,13 @@ void invoke;
       <div class="sidebar-illus">
         <Illustration compact />
       </div>
-      <!-- 版本号：点击跳关于页检查更新，有更新时显示红点；标题与版本号同一行 -->
-      <button class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : '点击查看关于页'" @click="goAbout">
+      <!-- 版本号：有更新时显示红点；仅展示，不跳转 -->
+      <div class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : appVersion">
         <span class="footer-title">多平台 AI 账号管理中心</span>
         <span class="ver-chip" :class="{ 'has-update': updateAvailable }">
           {{ updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
         </span>
-      </button>
+      </div>
     </aside>
 
     <div class="main-area">

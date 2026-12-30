@@ -218,6 +218,7 @@ pub fn run() {
             commands::widget::widget_status,
             commands::widget::widget_open_main,
             commands::widget::widget_reset_size,
+            commands::widget::panel_preview_data,
             // 授权
             commands::auth::account_authorize,
             commands::auth::account_authorization_callback,
