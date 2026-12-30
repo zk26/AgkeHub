@@ -307,7 +307,20 @@ const B_DARK = {
   dotOff: "#605055",
 };
 const bPal = computed(() => {
-  if (!bFollow.value) return B_DARK;
+  if (!bFollow.value) {
+    // 编辑器必然在应用背景图：镜像原生 panel_detail_colors 的 bg-image 派生规则
+    // （固定黄色百分比/深色轨道在浅色背景图上不可读 → 从字体色派生）
+    const sub = text.value ? darken(text.value) : B_DARK.sub;
+    return {
+      ...B_DARK,
+      sub,
+      ring: sub,
+      bar: B_DARK.accent,
+      barTrack: sub,
+      activeRow: B_DARK.panel,
+      dotOff: sub,
+    };
+  }
   const p = wPal.value;
   return {
     bg: p.bg,
@@ -604,11 +617,11 @@ async function save() {
               <!-- 更新时间（内容流之后、按钮区上方右侧） -->
               <div class="w-updated" :style="{ color: wSub }">{{ widgetUpdatedText }}</div>
 
-              <!-- 底部按钮：刷新(accent) | 置顶 | 主窗 -->
+              <!-- 底部按钮：与卡片同款（卡片基色+透明度+边框+字体色） -->
               <div class="w-foot">
-                <span class="w-btn" :style="{ background: wPal.accent, color: '#ffffff' }">⟳ 刷新</span>
-                <span class="w-btn" :style="{ background: wPal.btn, color: wText }">{{ pinLabel }}</span>
-                <span class="w-btn" :style="{ background: wPal.btn, color: wText }">▣ 主窗</span>
+                <span class="w-btn" :style="{ ...wCardStyle, color: wText }">⟳ 刷新</span>
+                <span class="w-btn" :style="{ ...wCardStyle, color: wText }">{{ pinLabel }}</span>
+                <span class="w-btn" :style="{ ...wCardStyle, color: wText }">▣ 主窗</span>
               </div>
 
               <!-- 1px 外边框 -->
@@ -624,8 +637,8 @@ async function save() {
                   <span class="b-name" :style="{ color: bText }">Agkehub</span>
                   <span class="b-tsub" :style="{ color: bSub }">多平台 AI 账号管理</span>
                 </div>
-                <span class="b-btn" :style="{ background: bPal.btn, color: bText }">⟳</span>
-                <span class="b-btn" :style="{ background: bPal.btn, color: bText }">⚙</span>
+                <span class="b-btn" :style="{ ...bCardStyle, color: bText }">⟳</span>
+                <span class="b-btn" :style="{ ...bCardStyle, color: bText }">⚙</span>
               </div>
 
               <!-- 左：大圆环（进度弧 + 主题贴纸 + 平台 logo + 百分比徽章） -->
@@ -708,7 +721,7 @@ async function save() {
               <!-- 底部：上次刷新 + 查看详情（位置随列表高度） -->
               <div class="b-foot" :style="{ top: bubbleMock.footTop + 'px' }">
                 <span class="b-updated" :style="{ color: bSub }">⚡ 上次刷新 {{ bubbleMock.updated }}</span>
-                <span class="b-btn-detail" :style="{ background: bPal.btn, color: bText }">查看详情 →</span>
+                <span class="b-btn-detail" :style="{ ...bCardStyle, color: bText }">查看详情 →</span>
               </div>
             </div>
           </div>

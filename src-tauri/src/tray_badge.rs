@@ -8,7 +8,7 @@ use crate::error::{AgError, AgResult};
 use crate::models::AccountFilter;
 use crate::state::AppState;
 use crate::widget_native::{
-    clamp_to_work_area, decode_bg_png, decode_logo, logo_key, make_font, platform_logos, round_button,
+    clamp_to_work_area, decode_bg_png, decode_logo, logo_key, make_font, platform_logos,
     round_fill, scale, text, LogoBitmap, WidgetTheme, WHITE,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -98,7 +98,8 @@ fn themed(st: &BadgeState) -> WidgetTheme {
     th
 }
 
-/// 面板细节配色：跟随主题时从调色板派生，深色玻璃模式用固定值
+/// 面板细节配色：跟随主题时从调色板派生；深色玻璃模式固定值；
+/// 设了自定义背景图时从字体色派生（固定黄色百分比/深色轨道在浅色背景上不可读）
 /// （返回：圆环底环 / 百分比与进度条 / 进度条轨道 / 活跃行底色 / 非活跃状态点）
 fn panel_detail_colors(st: &BadgeState, th: &WidgetTheme) -> (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) {
     if st.theme_follow {
@@ -107,6 +108,14 @@ fn panel_detail_colors(st: &BadgeState, th: &WidgetTheme) -> (COLORREF, COLORREF
             th.accent,
             th.border,
             th.panel,
+            th.sub,
+        )
+    } else if st.bg.is_some() {
+        (
+            th.sub,
+            th.accent,
+            th.sub,
+            crate::widget_native::card_base(th, st.card_color),
             th.sub,
         )
     } else {
@@ -1326,7 +1335,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         bottom: title_h - scale(6, dpi),
     };
     text(hdc, "多平台 AI 账号管理", &mut sr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    // 刷新按钮（右上）
+    // 刷新按钮（右上，卡片同款：卡片基色+透明度+字体色）
     let btn_s = scale(30, dpi);
     st.btn_refresh = RECT {
         left: w - pad - btn_s * 2 - scale(10, dpi),
@@ -1334,12 +1343,25 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         right: w - pad - btn_s - scale(10, dpi),
         bottom: (title_h + btn_s) / 2,
     };
-    round_button(hdc, if st.busy { "…" } else { "⟳" }, &mut (st.btn_refresh.clone()), st.font_title, th.btn, th.text, scale(8, dpi));
-    // 设置按钮（打开主窗）
+    crate::widget_native::card_button(
+        hdc,
+        if st.busy { "…" } else { "⟳" },
+        &mut st.btn_refresh.clone(),
+        st.font_title,
+        scale(8, dpi),
+        badge_card_base(&th, st),
+        st.card_alpha,
+        th.border,
+        if st.busy { th.sub } else { th.text },
+    );
+    // 设置按钮（打开主窗，卡片同款）
     let mut br2 = st.btn_refresh;
     br2.left += btn_s + scale(10, dpi);
     br2.right += btn_s + scale(10, dpi);
-    round_button(hdc, "⚙", &mut br2, st.font_title, th.btn, th.text, scale(8, dpi));
+    crate::widget_native::card_button(
+        hdc, "⚙", &mut br2, st.font_title, scale(8, dpi),
+        badge_card_base(&th, st), st.card_alpha, th.border, th.text,
+    );
 
     let active = active_row(st);
     let pct = active.map(percent_of).unwrap_or(0);
@@ -1696,7 +1718,10 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         right: fr.right,
         bottom: fr.bottom,
     };
-    round_button(hdc, "查看详情 →", &mut st.btn_detail.clone(), st.font_body, th.btn, th.text, scale(8, dpi));
+    crate::widget_native::card_button(
+        hdc, "查看详情 →", &mut st.btn_detail.clone(), st.font_body, scale(8, dpi),
+        badge_card_base(&th, st), st.card_alpha, th.border, th.text,
+    );
 
     // 兜底：窗口比内容矮时裁剪提示（调试期用）
     let _ = (h, foot_h);

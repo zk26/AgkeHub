@@ -189,7 +189,7 @@ pub async fn update_check(
 }
 
 /// 软件内更新：下载安装包到临时目录（进度经 update://progress 事件推送），
-/// 完成后启动 NSIS 静默安装并退出应用。
+/// 完成后启动 NSIS 安装向导（可见界面），用户确认完成更新。
 #[tauri::command]
 pub async fn update_download_and_install(
     state: State<'_, crate::state::AppState>,
@@ -249,13 +249,12 @@ pub async fn update_download_and_install(
         serde_json::json!({ "downloaded": downloaded, "total": total, "percent": 100 }),
     );
 
-    // 启动静默安装（installer.nsh 会自动结束旧实例），随后退出本应用
+    // 启动可见的安装向导（不带 /S，用户能看到安装进度与结果），启动后退出本应用；
+    // installer.nsh 的 PREINSTALL 钩子会结束残留的旧实例
     let dest_path = dest.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let _ = std::process::Command::new(&dest_path)
-            .arg("/S")
-            .spawn();
+        let _ = std::process::Command::new(&dest_path).spawn();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         if let Some(h) = app.get_webview_window("main") {
             let _ = h.close();
@@ -263,7 +262,7 @@ pub async fn update_download_and_install(
         app.exit(0);
     });
     Ok(crate::models::ApiResponse::ok(format!(
-        "安装包已下载到 {}，正在启动安装…",
+        "安装向导已启动，请按提示完成更新（安装包：{}）",
         dest.display()
     )))
 }

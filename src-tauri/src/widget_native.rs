@@ -1699,18 +1699,17 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
         bottom: h - foot_h + 5 + bh,
     };
     st.btn_refresh = r1;
-    // 刷新按钮：主题色底白字；刷新中降级为面板色 + 次要文字
-    let (bg, fg) = if st.busy {
-        (th.btn, th.sub)
-    } else if st.hover == HOVER_REFRESH {
-        (hover_color(th.accent, th.light), WHITE)
-    } else {
-        (th.accent, WHITE)
-    };
+    // 刷新按钮：与卡片同款（卡片基色+透明度+字体色）；刷新中降级为次要文字
     let label = if st.busy { "刷新中…" } else { "⟳ 刷新" };
-    round_button(mem, label, &mut r1, st.font_body, bg, fg, scale(7, st.dpi));
+    let refresh_hover = st.hover == HOVER_REFRESH;
+    let refresh_c = if refresh_hover { hover_color(card_c, th.light) } else { card_c };
+    card_button(
+        mem, label, &mut r1, st.font_body, scale(7, st.dpi),
+        refresh_c, card_alpha, th.border,
+        if st.busy { th.sub } else { th.text },
+    );
 
-    // 置顶切换按钮：显示当前状态，点击切换
+    // 置顶切换按钮：显示当前状态，点击切换（卡片同款）
     let mut r2 = RECT {
         left: r1.right + gap,
         top: r1.top,
@@ -1718,13 +1717,9 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
         bottom: r1.bottom,
     };
     st.btn_pin = r2;
-    let bg_pin = if st.hover == HOVER_PIN {
-        hover_color(th.btn, th.light)
-    } else {
-        th.btn
-    };
     let pin_label = if st.topmost { "取消置顶" } else { "置顶" };
-    round_button(mem, pin_label, &mut r2, st.font_body, bg_pin, th.text, scale(7, st.dpi));
+    let pin_c = if st.hover == HOVER_PIN { hover_color(card_c, th.light) } else { card_c };
+    card_button(mem, pin_label, &mut r2, st.font_body, scale(7, st.dpi), pin_c, card_alpha, th.border, th.text);
 
     let mut r3 = RECT {
         left: r2.right + gap,
@@ -1733,12 +1728,8 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
         bottom: r1.bottom,
     };
     st.btn_main = r3;
-    let bg2 = if st.hover == HOVER_MAIN {
-        hover_color(th.btn, th.light)
-    } else {
-        th.btn
-    };
-    round_button(mem, "▣ 主窗", &mut r3, st.font_body, bg2, th.text, scale(7, st.dpi));
+    let main_c = if st.hover == HOVER_MAIN { hover_color(card_c, th.light) } else { card_c };
+    card_button(mem, "▣ 主窗", &mut r3, st.font_body, scale(7, st.dpi), main_c, card_alpha, th.border, th.text);
 
     // 外边框（细，主题边色）
     frame(hdc, &full, th.border);
@@ -1945,7 +1936,15 @@ pub(crate) unsafe fn round_fill_alpha(
             let (cr, cg, cb, ca) = if !in_rr(x, y, (rad - 1).max(1)) {
                 (br, bg, bb, 255)
             } else {
-                (fr, fg, fb, alpha)
+                // AC_SRC_ALPHA 要求预乘 BGRA：颜色按 alpha 预乘，否则低透明度卡片
+                // 实际渲染成「颜色 + (1-alpha)×背景」趋近实色，透不出背景
+                let a = alpha as u32;
+                (
+                    (fr * a / 255) as u32,
+                    (fg * a / 255) as u32,
+                    (fb * a / 255) as u32,
+                    alpha,
+                )
             };
             let i = ((y * w + x) * 4) as usize;
             px[i] = cb as u8;
@@ -2003,8 +2002,19 @@ pub(crate) unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: C
     let _ = SelectObject(hdc, old);
 }
 
-/// 圆角按钮：圆角填充 + 居中文字
-pub(crate) unsafe fn round_button(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, bg: COLORREF, fg: COLORREF, radius: i32) {
-    round_fill(hdc, r, radius, bg, COLORREF(0));
+/// 卡片同款按钮：卡片基色 + 卡片透明度 + 边框 + 字体色，随背景编辑器的
+/// 卡片颜色/不透明度/字体颜色设置一起变化（半透明真正透出背景）
+pub(crate) unsafe fn card_button(
+    hdc: HDC,
+    s: &str,
+    r: &mut RECT,
+    font: HFONT,
+    radius: i32,
+    card_c: COLORREF,
+    card_alpha: u8,
+    border: COLORREF,
+    fg: COLORREF,
+) {
+    round_fill_alpha(hdc, r, radius, card_c, border, card_alpha);
     text(hdc, s, r, font, fg, DT_CENTER);
 }
