@@ -1731,8 +1731,9 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
     let main_c = if st.hover == HOVER_MAIN { hover_color(card_c, th.light) } else { card_c };
     card_button(mem, "▣ 主窗", &mut r3, st.font_body, scale(7, st.dpi), main_c, card_alpha, th.border, th.text);
 
-    // 外边框（细，主题边色）
-    frame(hdc, &full, th.border);
+    // 外边框（细，主题边色）。必须画进缓冲位图：画在 hdc 上会被下方 BitBlt 整体覆盖，
+    // 导致实际窗口从未显示外边框（与编辑器预览不一致）
+    frame(mem, &full, th.border);
 
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);

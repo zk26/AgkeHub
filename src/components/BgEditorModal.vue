@@ -345,8 +345,9 @@ const bCardStyle = computed(() => ({
   boxShadow: `inset 0 0 0 1px ${bPal.value.border}`,
 }));
 /// 活跃账号行高亮：半透明活跃底色透出背景 + accent 描边
+/// （底色镜像原生 card_base：自定义卡片色优先，否则面板色）
 const bActiveRow = computed(() => ({
-  background: rgba(bPal.value.activeRow, alpha.value),
+  background: rgba(card.value || bPal.value.activeRow, alpha.value),
   boxShadow: `inset 0 0 0 1px ${bPal.value.accent}`,
 }));
 
@@ -1029,22 +1030,30 @@ async function save() {
   left: 56px;
   top: 0;
   height: 52px;
+  /* 宽度镜像原生矩形：名称右缘 = w/2（215），副标题右缘 = w/2+40（255），否则 CJK 副标题逐字竖排折行 */
+  width: 199px;
 }
 /* 名称行中心 18（原生 6..30 VCenter）、副标题行中心 36（原生 26..46） */
 .b-name {
   position: absolute;
   top: 6px;
+  width: 159px;
   height: 24px;
   line-height: 24px;
   font-size: 14px;
   font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .b-tsub {
   position: absolute;
   top: 26px;
+  width: 100%;
   height: 20px;
   line-height: 20px;
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .b-btn {
   position: absolute;
@@ -1161,19 +1170,26 @@ async function save() {
 .b-stat-t {
   position: absolute;
   left: 32px;
+  right: 50px;
   top: 6px;
   height: 18px;
   line-height: 18px;
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .b-stat-v {
   position: absolute;
   left: 32px;
+  right: 50px;
   top: 20px;
   height: 24px;
   line-height: 24px;
   font-size: 14px;
   font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .b-stat-pct {
   position: absolute;
@@ -1296,9 +1312,12 @@ async function save() {
   position: absolute;
   left: 0;
   top: 0;
+  width: 180px;
   height: 36px;
   line-height: 36px;
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .b-btn-detail {
   position: absolute;
