@@ -72,9 +72,12 @@ const HOVER_REFRESH: u8 = 1;
 const HOVER_MAIN: u8 = 2;
 const HOVER_CLOSE: u8 = 3;
 const HOVER_PIN: u8 = 4;
+const HOVER_SORT: u8 = 5;
 
 /// 置顶偏好设置键（"0" = 不置顶，缺省置顶）
 const TOPMOST_KEY: &str = "widget.topmost";
+/// 数据更新时间（"%H:%M:%S"）：预览与实际显示同一份
+const UPDATED_KEY: &str = "widget.last_refresh";
 
 /// 设置保存后通知悬浮窗立即刷新（无需等 30s 定时器）
 pub fn notify_widget_reload() {
@@ -123,9 +126,10 @@ pub(crate) struct WidgetTheme {
 pub(crate) fn parse_color(hex: &str) -> COLORREF {
     let h = hex.trim_start_matches('#');
     let v = u32::from_str_radix(h, 16).unwrap_or(0x333333);
-    let r = v & 0xff;
+    // #RRGGBB → COLORREF(0x00BBGGRR)：红蓝通道对调（与 parse_color_ref 一致）
+    let r = (v >> 16) & 0xff;
     let g = (v >> 8) & 0xff;
-    let b = (v >> 16) & 0xff;
+    let b = v & 0xff;
     COLORREF(r | (g << 8) | (b << 16))
 }
 
@@ -253,6 +257,7 @@ struct WidgetState {
     btn_pin: RECT,
     btn_main: RECT,
     btn_close: RECT,
+    btn_sort: RECT,
     /// 用户自定义尺寸（逻辑像素）；0 = 跟随默认/内容
     custom_w: i32,
     custom_h: i32,
@@ -388,9 +393,29 @@ impl WidgetState {
             HOVER_PIN
         } else if hit(&self.btn_main) {
             HOVER_MAIN
+        } else if hit(&self.btn_sort) {
+            HOVER_SORT
         } else {
             HOVER_NONE
         }
+    }
+}
+
+/// 面板排序模式三态循环：custom(—) → asc(▲) → desc(▼) → custom
+pub(crate) fn cycle_panel_sort(current: &str) -> &'static str {
+    match current {
+        "asc" => "desc",
+        "desc" => "custom",
+        _ => "asc",
+    }
+}
+
+/// 排序模式图标：升序 ▲ / 降序 ▼ / 默认 —
+pub(crate) fn sort_glyph(mode: &str) -> &'static str {
+    match mode {
+        "asc" => "▲",
+        "desc" => "▼",
+        _ => "—",
     }
 }
 
@@ -557,6 +582,43 @@ fn content_width(st: &WidgetState) -> i32 {
     scale(if st.custom_w > 0 { st.custom_w } else { W_BASE }, st.dpi)
 }
 
+/// 默认高度（96dpi 逻辑像素）：与 default_height 同构，供预览/设置读取窗口逻辑尺寸
+pub fn default_height_logical(n_p: usize, n_e: usize) -> i32 {
+    let half = PAD / 2;
+    let (max_p, max_e) = default_max_rows();
+    half + TITLE_H
+        + section_height(n_p, max_p, ROW_H, ROW_GAP, SECTION_H, half)
+        + section_height(n_e, max_e, ROW_H, ROW_GAP, SECTION_H, half)
+        + SECTION_H
+        + FOOT_H
+        + half
+}
+
+/// 小插件窗口逻辑尺寸 (宽,高)：widget.size "宽,高" 优先，缺省 296 宽 × 按行数收缩高度。
+/// 与 content_width/content_height 的取值规则一致（96dpi 逻辑像素）。
+pub fn logical_size_from(n_p: usize, n_e: usize, size_setting: &str) -> (i32, i32) {
+    let mut w = 0;
+    let mut h = 0;
+    for (i, part) in size_setting.split(',').enumerate() {
+        if let Ok(v) = part.trim().parse::<i32>() {
+            if v > 0 {
+                if i == 0 {
+                    w = v;
+                } else if i == 1 {
+                    h = v;
+                }
+            }
+        }
+    }
+    if w <= 0 {
+        w = W_BASE;
+    }
+    if h <= 0 {
+        h = default_height_logical(n_p, n_e);
+    }
+    (w, h)
+}
+
 /// 两个分组在客户区的 y 区间 (平台 top/bottom, 工具 top/bottom)，滚轮命中测试用。
 /// 纵向排布与 paint() 严格一致；win_h 传实时窗口高度（物理像素）。
 fn section_ranges(st: &WidgetState, win_h: i32) -> (i32, i32, i32, i32) {
@@ -653,7 +715,12 @@ fn reload(st: &mut WidgetState) -> bool {
         };
     }
 
-    let mut platform = Vec::new();
+    let sort_mode = st
+        .svc
+        .db
+        .get_setting(crate::services::SET_PANEL_SORT)
+        .unwrap_or_default();
+    let mut platform: Vec<(f64, (String, String, String))> = Vec::new();
     let mut filter = AccountFilter::default();
     filter.enabled = Some(true);
     if let Ok(accounts) = st.svc.db.list_accounts(&filter) {
@@ -662,27 +729,30 @@ fn reload(st: &mut WidgetState) -> bool {
                 continue;
             }
             // 无积分快照也显示（按 0 占位），避免账号“消失”
-            let val = match st.svc.db.credit_by_account(&a.id) {
+            let (num, val) = match st.svc.db.credit_by_account(&a.id) {
                 Ok(Some(c)) => {
                     let avail = c.available_credits.unwrap_or(0.0);
-                    format_num(avail, &c.unit)
+                    (avail, format_num(avail, &c.unit))
                 }
-                _ => "0".to_string(),
+                _ => (0.0, "0".to_string()),
             };
-            platform.push((a.account_name, val, a.platform_id.clone()));
+            platform.push((num, (a.account_name, val, a.platform_id.clone())));
         }
     }
-    let mut external = Vec::new();
+    let mut external: Vec<(f64, (String, String, String))> = Vec::new();
     if let Ok(entries) = st.svc.db.external_entries_with_balance() {
         for (e, bal, _at) in entries {
             if e.enabled {
                 let b = bal.unwrap_or(0.0);
-                external.push((e.name, format_num(b, &e.currency), String::new()));
+                external.push((b, (e.name, format_num(b, &e.currency), String::new())));
             }
         }
     }
-    st.platform = platform;
-    st.external = external;
+    // 面板排序（panel.sort）：asc/desc 按余额数值排序，custom 保持账户管理顺序
+    crate::services::sort_by_value(&mut platform, &sort_mode, |t| t.0);
+    crate::services::sort_by_value(&mut external, &sort_mode, |t| t.0);
+    st.platform = platform.into_iter().map(|(_, t)| t).collect();
+    st.external = external.into_iter().map(|(_, t)| t).collect();
     // 数据行数可能减少，滚动偏移收紧到有效范围
     let (_mp, _me) = visible_maxes(st, content_height(st));
     st.scroll_p = st.scroll_p.min(st.platform.len().saturating_sub(_mp));
@@ -725,6 +795,8 @@ fn reload(st: &mut WidgetState) -> bool {
     st.data_fp = fp;
     if changed {
         st.updated = chrono::Local::now().format("%H:%M:%S").to_string();
+        // 持久化显示用时间：背景图编辑器预览读同一键，预览与实际一模一样
+        let _ = st.svc.db.set_setting(UPDATED_KEY, &st.updated);
     }
     changed
 }
@@ -961,6 +1033,11 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
                 .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
         })
         .unwrap_or((0, 0));
+    // 数据更新时间（预览与实际同一份）
+    let updated = svc
+        .db
+        .get_setting(UPDATED_KEY)
+        .unwrap_or_else(|| "--:--:--".into());
     let state = Box::new(WidgetState {
         app,
         svc,
@@ -980,7 +1057,7 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         scroll_p: 0,
         scroll_e: 0,
         data_fp: 0,
-        updated: "--:--:--".into(),
+        updated,
         busy: false,
         topmost,
         theme: initial_theme,
@@ -989,6 +1066,7 @@ unsafe fn widget_thread(app: AppHandle, svc: Arc<Services>) {
         btn_pin: Default::default(),
         btn_main: Default::default(),
         btn_close: Default::default(),
+        btn_sort: Default::default(),
         custom_w,
         custom_h,
         sizing: false,
@@ -1236,6 +1314,21 @@ unsafe fn widget_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if hit(&st.btn_main) {
                 commands::widget::show_main(&st.app);
+            } else if hit(&st.btn_sort) {
+                // 排序三态切换：默认(—) → 升序(▲) → 降序(▼)，气泡面板同步刷新
+                let cur = st
+                    .svc
+                    .db
+                    .get_setting(crate::services::SET_PANEL_SORT)
+                    .unwrap_or_default();
+                let next = cycle_panel_sort(&cur);
+                let _ = st
+                    .svc
+                    .db
+                    .set_setting(crate::services::SET_PANEL_SORT, next);
+                reload(st);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                crate::tray_badge::notify_badge_reload();
             }
             LRESULT(0)
         }
@@ -1552,6 +1645,33 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, st: &mut WidgetState) {
     // 卡片填充（自定义颜色/透明度在 reload 已解析；半透明由 round_fill_alpha 真正透出背景）
     let card_c = card_base(th, st.card_color);
     let card_alpha = st.card_alpha;
+
+    // 排序切换小图标（首组标题行右侧）：▲ 升序 / ▼ 降序 / — 默认（panel.sort 三态循环）
+    {
+        let mode = st
+            .svc
+            .db
+            .get_setting(crate::services::SET_PANEL_SORT)
+            .unwrap_or_default();
+        let mut sort_r = RECT {
+            left: w - pad - scale(24, st.dpi),
+            top: y,
+            right: w - pad,
+            bottom: y + sec_h,
+        };
+        st.btn_sort = sort_r;
+        if st.hover == HOVER_SORT {
+            round_fill(mem, &sort_r, scale(6, st.dpi), hover_color(th.panel, th.light), COLORREF(0));
+        }
+        text(
+            mem,
+            sort_glyph(&mode),
+            &mut sort_r,
+            st.font_body,
+            th.accent,
+            DT_CENTER,
+        );
+    }
 
     draw_section(
         mem, w, pad, sec_h, row_h, st.dpi, st.font_small, st.font_body, th, card_c, card_alpha,

@@ -270,11 +270,11 @@ const STICKERS: Record<string, string> = {
 };
 const stickerSrc = STICKERS[themeId] ?? stickerNeon;
 
-/// 次要色 = 主色 55% 暗度（对齐 themed() 的 sub 派生公式）
+/// 次要色 = 主色 55% 暗度（对齐 themed() 的 sub 派生公式，整数截断与 Rust 一致）
 function darken(hex: string): string {
   const h = hex.replace("#", "");
   const d = (i: number) =>
-    Math.round((parseInt(h.slice(i, i + 2), 16) * 55) / 100)
+    Math.floor((parseInt(h.slice(i, i + 2), 16) * 55) / 100)
       .toString(16)
       .padStart(2, "0");
   return `#${d(0)}${d(2)}${d(4)}`;
@@ -285,7 +285,11 @@ const wText = computed(() => (text.value ? text.value : wPal.value.text));
 const wSub = computed(() => (text.value ? darken(text.value) : wPal.value.sub));
 /// 卡片填充：rgba 真透明（透出背景图），与原生 round_fill_alpha 一致
 const wCard = computed(() => rgba(card.value || wPal.value.panel, alpha.value));
-const wCardStyle = computed(() => ({ background: wCard.value, border: `1px solid ${wPal.value.border}` }));
+/// 描边用 inset 阴影：与 round_fill_alpha 的内环一致，且不影响盒模型尺寸
+const wCardStyle = computed(() => ({
+  background: wCard.value,
+  boxShadow: `inset 0 0 0 1px ${wPal.value.border}`,
+}));
 
 // —— 气泡面板颜色：跟随模式用主题调色板（细节色同 panel_detail_colors 派生），否则深色玻璃 ——
 const B_DARK = {
@@ -323,17 +327,27 @@ const bPal = computed(() => {
 const bText = computed(() => (text.value ? text.value : bPal.value.text));
 const bSub = computed(() => (text.value ? darken(text.value) : bPal.value.sub));
 const bCard = computed(() => rgba(card.value || bPal.value.panel, alpha.value));
-const bCardStyle = computed(() => ({ background: bCard.value, border: `1px solid ${bPal.value.border}` }));
+const bCardStyle = computed(() => ({
+  background: bCard.value,
+  boxShadow: `inset 0 0 0 1px ${bPal.value.border}`,
+}));
 /// 活跃账号行高亮：半透明活跃底色透出背景 + accent 描边
 const bActiveRow = computed(() => ({
   background: rgba(bPal.value.activeRow, alpha.value),
-  border: `1px solid ${bPal.value.accent}`,
+  boxShadow: `inset 0 0 0 1px ${bPal.value.accent}`,
 }));
 
-// —— mock 固定坐标系（96dpi 逻辑像素） ——
-/// 小插件 = 296 逻辑宽（WIDGET_W_BASE）；气泡面板 = 430×560（PANEL_W/H）
-const MOCK_W = computed(() => (props.target === "bubble" ? 430 : 296));
-/// mock 高度 = 预览框实际高度 / scale，即原生窗口高度
+// —— mock 坐标系（96dpi 逻辑像素） ——
+/// 小插件 = 真实窗口逻辑宽（widget_w，默认 296）；气泡面板 = 430×560（PANEL_W/H）
+const MOCK_W = computed(() =>
+  props.target === "bubble" ? 430 : props.preview?.widget_w || 296,
+);
+/// mock 逻辑高度 = 真实窗口逻辑高（widget_h）；气泡固定 560
+const MOCK_H = computed(() =>
+  props.target === "bubble"
+    ? 560
+    : props.preview?.widget_h || (MOCK_W.value ? MOCK_W.value / props.aspect : 425),
+);
 const mockScale = computed(() => {
   const bw = boxSize.value.w;
   if (!bw) return 0;
@@ -344,7 +358,7 @@ const mockStyle = computed(() => {
   if (!s) return { display: "none" };
   return {
     width: `${MOCK_W.value}px`,
-    height: `${boxSize.value.w / props.aspect}px`,
+    height: `${MOCK_H.value}px`,
     transform: `scale(${s})`,
   };
 });
@@ -378,9 +392,6 @@ function visibleMaxes(nP: number, nE: number, winH: number): [number, number] {
   return [mp, me];
 }
 
-/// mock 逻辑高度（= 原生窗口逻辑高度）
-const mockHeightLogical = computed(() => (boxSize.value.w ? boxSize.value.w / props.aspect : 0));
-
 const WIDGET_FALLBACK: Array<{ name: string; value: string; platform_id: string }> = [
   { name: "教育号", value: "0 credits", platform_id: "workbuddy" },
   { name: "小号", value: "100 credits", platform_id: "workbuddy" },
@@ -398,7 +409,7 @@ const WIDGET_EXT_FALLBACK: Array<{ name: string; value: string; platform_id: str
 const widgetMock = computed(() => {
   const rows = props.preview?.widget_rows?.length ? props.preview.widget_rows : WIDGET_FALLBACK;
   const ext = props.preview?.widget_external?.length ? props.preview.widget_external : WIDGET_EXT_FALLBACK;
-  const [mp, me] = visibleMaxes(rows.length, ext.length, mockHeightLogical.value || 426);
+  const [mp, me] = visibleMaxes(rows.length, ext.length, MOCK_H.value || 425);
   return {
     rows: rows.slice(0, mp),
     rowHint: rows.length > mp ? `…还有 ${rows.length - mp} 个 · 滚轮查看更多` : "",
@@ -413,6 +424,17 @@ const widgetUpdatedText = computed(() => {
 });
 /// 积分数值颜色：字体色覆盖时跟随覆盖（对齐 draw_section val_color），否则 accent
 const wValColor = computed(() => (text.value ? text.value : wPal.value.accent));
+/// 名字列宽：对齐 draw_section（nr.left=42，nr.right=min(212, w-124)）
+const wNameW = computed(() => Math.max(0, Math.min(212, MOCK_W.value - 124) - 42));
+/// 排序图标（panel.sort 三态）：▲ 升序 / ▼ 降序 / — 默认
+const sortGlyph = computed(() => {
+  const m = props.preview?.panel_sort;
+  return m === "asc" ? "▲" : m === "desc" ? "▼" : "—";
+});
+/// 置顶按钮文案跟随实际状态（对齐 pin_label）
+const pinLabel = computed(() =>
+  props.preview?.widget_topmost ? "取消置顶" : "置顶",
+);
 
 /// 气泡：账号列表固定显示 4 行 + 滚动提示（PANEL_LIST_MAX_ROWS = 4）
 const bubbleMock = computed(() => {
@@ -435,7 +457,7 @@ const bubbleMock = computed(() => {
     shown,
     hint: rows.length > shown ? `▼ 还有 ${rows.length - shown} 个，滚轮滚动查看` : "",
     listH,
-    footTop: 280 + listH + 10,
+    footTop: 290 + listH + 10,
     /// 滚动条滑块高度 = 轨道高 × 可见比例（最小 12）
     thumbH: Math.max((listH - 40) * (shown / Math.max(rows.length, 1)), 12),
     activeIdx: (() => {
@@ -478,7 +500,8 @@ async function save() {
     const s0 = coverScale(box.clientWidth, box.clientHeight);
     const k = bakeW / box.clientWidth;
     ctx.translate(bakeW / 2 + panX.value * k, bakeH / 2 + panY.value * k);
-    ctx.scale(zoom.value, zoom.value);
+    // 烘焙画布是预览框的 k 倍：zoom 与图片尺寸都必须乘 k，否则烘焙结果是原图整幅铺开
+    ctx.scale(zoom.value * k, zoom.value * k);
     ctx.drawImage(
       img,
       (-natural.value.w * s0) / 2,
@@ -536,34 +559,45 @@ async function save() {
               </div>
 
               <div class="w-body">
-                <!-- 平台账号积分 -->
-                <div class="w-sec">
-                  <i :style="{ background: wPal.accent }" />
-                  <span :style="{ color: wSub }">平台账号积分</span>
-                </div>
-                <div v-for="r in widgetMock.rows" :key="r.name" class="w-row" :style="wCardStyle">
-                  <PlatformLogo :platform-id="r.platform_id" :name="r.name" :size="16" />
-                  <span class="w-name" :style="{ color: wText }">{{ r.name }}</span>
-                  <span class="w-spacer" />
-                  <span class="w-val" :style="{ color: wValColor }">{{ r.value }}</span>
-                </div>
-                <div v-if="widgetMock.rowHint" class="w-hint" :style="{ color: wSub }">
-                  {{ widgetMock.rowHint }}
+                <!-- 平台账号积分（首组标题行右侧 = 排序三态小图标） -->
+                <div class="w-group">
+                  <div class="w-sec">
+                    <i :style="{ background: wPal.accent }" />
+                    <span :style="{ color: wSub }">平台账号积分</span>
+                    <span class="w-sort" :style="{ color: wPal.accent }">{{ sortGlyph }}</span>
+                  </div>
+                  <template v-if="widgetMock.rows.length">
+                    <div v-for="r in widgetMock.rows" :key="r.name" class="w-row" :style="wCardStyle">
+                      <PlatformLogo :platform-id="r.platform_id" :name="r.name" :size="16" />
+                      <span class="w-name" :style="{ color: wText, width: wNameW + 'px' }">{{ r.name }}</span>
+                      <span class="w-spacer" />
+                      <span class="w-val" :style="{ color: wValColor }">{{ r.value }}</span>
+                    </div>
+                    <div v-if="widgetMock.rowHint" class="w-hint" :style="{ color: wSub }">
+                      {{ widgetMock.rowHint }}
+                    </div>
+                  </template>
+                  <div v-else class="w-empty" :style="{ color: wSub }">暂无数据</div>
                 </div>
 
                 <!-- AI 工具余额（行无 logo，缩进同款） -->
-                <div class="w-sec">
-                  <i :style="{ background: wPal.accent }" />
-                  <span :style="{ color: wSub }">AI 工具余额</span>
-                </div>
-                <div v-for="r in widgetMock.ext" :key="r.name" class="w-row" :style="wCardStyle">
-                  <span class="w-nologo" />
-                  <span class="w-name" :style="{ color: wText }">{{ r.name }}</span>
-                  <span class="w-spacer" />
-                  <span class="w-val" :style="{ color: wValColor }">{{ r.value }}</span>
-                </div>
-                <div v-if="widgetMock.extHint" class="w-hint" :style="{ color: wSub }">
-                  {{ widgetMock.extHint }}
+                <div class="w-group">
+                  <div class="w-sec">
+                    <i :style="{ background: wPal.accent }" />
+                    <span :style="{ color: wSub }">AI 工具余额</span>
+                  </div>
+                  <template v-if="widgetMock.ext.length">
+                    <div v-for="r in widgetMock.ext" :key="r.name" class="w-row" :style="wCardStyle">
+                      <span class="w-nologo" />
+                      <span class="w-name" :style="{ color: wText, width: wNameW + 'px' }">{{ r.name }}</span>
+                      <span class="w-spacer" />
+                      <span class="w-val" :style="{ color: wValColor }">{{ r.value }}</span>
+                    </div>
+                    <div v-if="widgetMock.extHint" class="w-hint" :style="{ color: wSub }">
+                      {{ widgetMock.extHint }}
+                    </div>
+                  </template>
+                  <div v-else class="w-empty" :style="{ color: wSub }">暂无数据</div>
                 </div>
               </div>
 
@@ -573,7 +607,7 @@ async function save() {
               <!-- 底部按钮：刷新(accent) | 置顶 | 主窗 -->
               <div class="w-foot">
                 <span class="w-btn" :style="{ background: wPal.accent, color: '#ffffff' }">⟳ 刷新</span>
-                <span class="w-btn" :style="{ background: wPal.btn, color: wText }">置顶</span>
+                <span class="w-btn" :style="{ background: wPal.btn, color: wText }">{{ pinLabel }}</span>
                 <span class="w-btn" :style="{ background: wPal.btn, color: wText }">▣ 主窗</span>
               </div>
 
@@ -614,7 +648,11 @@ async function save() {
               </div>
               <div
                 class="b-ring-badge"
-                :style="{ background: bPal.panel, border: `1px solid ${bPal.accent}`, color: bText }"
+                :style="{
+                  background: bPal.panel,
+                  boxShadow: `inset 0 0 0 1px ${bPal.accent}`,
+                  color: bText,
+                }"
               >
                 {{ bubbleMock.rows.length ? `${bubbleMock.pct}%` : "—" }}
               </div>
@@ -640,6 +678,7 @@ async function save() {
                 <div class="b-list-head" :style="{ color: bSub }">
                   账号列表（共 {{ bubbleMock.total }} 个）
                 </div>
+                <span class="b-sort" :style="{ color: bPal.accent }">{{ sortGlyph }}</span>
                 <div
                   v-for="(r, i) in bubbleMock.rows"
                   :key="r.name"
@@ -778,6 +817,11 @@ async function save() {
   width: 100%;
   height: 100%;
   font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  /* 盒模型统一 border-box：高度含内阴影描边，与 GDI 矩形完全一致 */
+  box-sizing: border-box;
+}
+.mock * {
+  box-sizing: border-box;
 }
 
 /* ===================== 小插件（296 逻辑宽） ===================== */
@@ -815,7 +859,7 @@ async function save() {
   top: 5px;
   width: 30px;
   height: 26px;
-  line-height: 24px;
+  line-height: 26px;
   text-align: center;
   font-size: 14px;
   font-weight: 700;
@@ -831,8 +875,13 @@ async function save() {
   padding: 5px 10px 0;
   flex: none;
 }
-/* 分组标题 22px：accent 圆点 6px + 文字 11px */
+/* 每组尾距 pad/2=5（draw_section 尾部 y += pad/2） */
+.w-group {
+  padding-bottom: 5px;
+}
+/* 分组标题 22px：accent 圆点 6px + 文字 11px + 右侧排序小图标 */
 .w-sec {
+  position: relative;
   height: 22px;
   display: flex;
   align-items: center;
@@ -844,6 +893,17 @@ async function save() {
   height: 6px;
   border-radius: 50%;
   flex: none;
+}
+/* 排序三态小图标（首组标题行右侧）：▲ 升序 / ▼ 降序 / — 默认 */
+.w-sort {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 24px;
+  height: 22px;
+  line-height: 22px;
+  text-align: center;
+  font-size: 12px;
 }
 /* 行卡片 26px + 3px 间距：logo 16 + 名字列（右缘钳制 130px）+ 积分右对齐列 100px */
 .w-row {
@@ -868,7 +928,6 @@ async function save() {
   flex: none;
 }
 .w-name {
-  width: 130px;
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -891,10 +950,15 @@ async function save() {
   padding-left: 4px;
   font-size: 11px;
   flex: none;
-  /* 段尾 pad/2（draw_section 尾部 y += pad/2） */
-  margin-bottom: 5px;
 }
-/* 更新时间：内容流之后右侧，11px */
+/* 空数据行（draw_section 空态“暂无数据”） */
+.w-empty {
+  height: 26px;
+  line-height: 26px;
+  padding-left: 4px;
+  font-size: 12px;
+}
+/* 更新时间：内容流之后右侧，11px（与上方组尾距相接） */
 .w-updated {
   flex: none;
   height: 22px;
@@ -902,7 +966,6 @@ async function save() {
   text-align: right;
   padding-right: 10px;
   font-size: 11px;
-  margin-top: 5px;
 }
 /* 底部按钮：h32，左右 10、下 5、间距 6；刷新 accent 底白字 */
 .w-foot {
@@ -953,16 +1016,21 @@ async function save() {
   left: 56px;
   top: 0;
   height: 52px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  line-height: 1.25;
 }
+/* 名称行中心 18（原生 6..30 VCenter）、副标题行中心 36（原生 26..46） */
 .b-name {
+  position: absolute;
+  top: 6px;
+  height: 24px;
+  line-height: 24px;
   font-size: 14px;
   font-weight: 700;
 }
 .b-tsub {
+  position: absolute;
+  top: 26px;
+  height: 20px;
+  line-height: 20px;
   font-size: 11px;
 }
 .b-btn {
@@ -1007,14 +1075,14 @@ async function save() {
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 9px), #000 calc(100% - 9px));
   mask: radial-gradient(farthest-side, transparent calc(100% - 9px), #000 calc(100% - 9px));
 }
-/* 圆环中心：主题贴纸 132×132（inner_r=66），AlphaBlend 235/255 ≈ 0.92 */
+/* 圆环中心：主题贴纸 132×132（inner_r=66），AlphaBlend 235/255 */
 .b-sticker {
   position: absolute;
   left: 16.5px;
   top: 16.5px;
   width: 132px;
   height: 132px;
-  opacity: 0.92;
+  opacity: 0.9216;
 }
 /* 平台 logo：inner 右下角，白色圆底托住 */
 .b-ring-logo-wrap {
@@ -1029,7 +1097,7 @@ async function save() {
   align-items: center;
   justify-content: center;
 }
-/* 百分比徽章 52×22：圆环顶部居中 */
+/* 百分比徽章 52×22：圆环顶部居中（文字 VCenter 于整个 22px） */
 .b-ring-badge {
   position: absolute;
   left: 85px;
@@ -1038,7 +1106,7 @@ async function save() {
   height: 22px;
   border-radius: 8px;
   text-align: center;
-  line-height: 20px;
+  line-height: 22px;
   font-size: 11px;
 }
 /* 账号名：圆环下方居中，accent 色 */
@@ -1117,12 +1185,12 @@ async function save() {
   display: block;
   height: 100%;
 }
-/* 账号列表：left/right 16、top 280、头 30 + 行×(34+2) + 10（高度随真实行数） */
+/* 账号列表：left/right 16、top 290（cy+2）、头 30 + 行×(34+2) + 10（高度随真实行数） */
 .b-list {
   position: absolute;
   left: 16px;
   right: 16px;
-  top: 280px;
+  top: 290px;
   border-radius: 10px;
   padding-top: 30px;
   overflow: hidden;
@@ -1172,12 +1240,25 @@ async function save() {
   text-align: right;
   flex: none;
 }
+/* 滚动提示：原生矩形 ry..ry+6（= 容器底-10..-4）VCenter 文字 */
 .b-list-hint {
   position: absolute;
   left: 12px;
-  bottom: 2px;
+  top: calc(100% - 10px);
+  height: 6px;
+  line-height: 6px;
   font-size: 11px;
-  line-height: 1;
+}
+/* 排序三态小图标（列表头右侧）：▲ 升序 / ▼ 降序 / — 默认 */
+.b-sort {
+  position: absolute;
+  right: 12px;
+  top: 6px;
+  width: 28px;
+  height: 24px;
+  line-height: 24px;
+  text-align: center;
+  font-size: 12px;
 }
 /* 右侧细滚动条：距右 6px、宽 3px，滑块按可见比例 4/7 */
 .b-scrollbar {

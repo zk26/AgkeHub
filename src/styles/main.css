@@ -160,7 +160,6 @@ body {
   color: var(--text-2);
   font-size: 12px;
   text-align: center;
-  /* 仅展示版本号，不可点击 */
   width: 100%;
   /* 标题与版本号同一排 */
   display: flex;
@@ -175,13 +174,27 @@ body {
   white-space: nowrap;
 }
 
-/* 版本号小徽标：有更新时右上角红点 */
+/* 版本号小徽标（button）：点击检查更新，有更新时右上角红点 */
 .ver-chip {
   position: relative;
   display: inline-block;
   padding: 1px 6px;
   border-radius: 8px;
   background: var(--bg-2, rgba(0, 0, 0, 0.06));
+  border: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  line-height: 1.5;
+}
+
+.ver-chip:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.ver-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .ver-chip.has-update {

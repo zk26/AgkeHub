@@ -67,6 +67,9 @@ pub struct PanelPreviewData {
     pub widget_rows: Vec<PreviewRow>,
     pub widget_external: Vec<PreviewRow>,
     pub widget_updated: String,
+    /// 小插件窗口逻辑尺寸（96dpi）：mock 按此宽高建模，缩放到预览框即一模一样
+    pub widget_w: i32,
+    pub widget_h: i32,
     pub bubble_rows: Vec<PreviewRow>,
     pub bubble_active_name: String,
     pub bubble_active_pct: i64,
@@ -80,13 +83,21 @@ pub struct PanelPreviewData {
     pub bubble_theme_follow: bool,
     /// 当前主题 id（跟随模式下预览取该调色板）
     pub theme_id: String,
+    /// 面板排序模式（panel.sort）：custom / asc / desc（排序图标三态）
+    pub panel_sort: String,
+    /// 小插件是否置顶（决定底部按钮显示“取消置顶”/“置顶”）
+    pub widget_topmost: bool,
 }
 
 /// 悬浮窗行组装（对齐 widget_native::reload，避免窗口线程额外查询）
 fn collect_widget_rows(
     svc: &crate::services::Services,
 ) -> (Vec<PreviewRow>, Vec<PreviewRow>) {
-    let mut rows = Vec::new();
+    let sort_mode = svc
+        .db
+        .get_setting(crate::services::SET_PANEL_SORT)
+        .unwrap_or_default();
+    let mut rows: Vec<(f64, PreviewRow)> = Vec::new();
     let mut filter = crate::models::AccountFilter::default();
     filter.enabled = Some(true);
     if let Ok(accounts) = svc.db.list_accounts(&filter) {
@@ -94,33 +105,46 @@ fn collect_widget_rows(
             if !a.widget_visible {
                 continue;
             }
-            let val = match svc.db.credit_by_account(&a.id) {
-                Ok(Some(c)) => crate::widget_native::format_num(
-                    c.available_credits.unwrap_or(0.0),
-                    &c.unit,
-                ),
-                _ => "0".to_string(),
+            let (num, val) = match svc.db.credit_by_account(&a.id) {
+                Ok(Some(c)) => {
+                    let avail = c.available_credits.unwrap_or(0.0);
+                    (avail, crate::widget_native::format_num(avail, &c.unit))
+                }
+                _ => (0.0, "0".to_string()),
             };
-            rows.push(PreviewRow {
-                name: a.account_name,
-                value: val,
-                platform_id: a.platform_id,
-            });
+            rows.push((
+                num,
+                PreviewRow {
+                    name: a.account_name,
+                    value: val,
+                    platform_id: a.platform_id,
+                },
+            ));
         }
     }
-    let mut external = Vec::new();
+    let mut external: Vec<(f64, PreviewRow)> = Vec::new();
     if let Ok(entries) = svc.db.external_entries_with_balance() {
         for (e, bal, _at) in entries {
             if e.enabled {
-                external.push(PreviewRow {
-                    name: e.name,
-                    value: crate::widget_native::format_num(bal.unwrap_or(0.0), &e.currency),
-                    platform_id: String::new(),
-                });
+                let b = bal.unwrap_or(0.0);
+                external.push((
+                    b,
+                    PreviewRow {
+                        name: e.name,
+                        value: crate::widget_native::format_num(b, &e.currency),
+                        platform_id: String::new(),
+                    },
+                ));
             }
         }
     }
-    (rows, external)
+    // 与 widget_native::reload 同一排序规则（panel.sort 三态）
+    crate::services::sort_by_value(&mut rows, &sort_mode, |t| t.0);
+    crate::services::sort_by_value(&mut external, &sort_mode, |t| t.0);
+    (
+        rows.into_iter().map(|(_, r)| r).collect(),
+        external.into_iter().map(|(_, r)| r).collect(),
+    )
 }
 
 /// 余额气泡行组装（对齐 tray_badge::reload / balance_text / paint_panel 卡片）
@@ -139,7 +163,13 @@ fn collect_bubble_data(
     String,
 ) {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let accounts = svc.db.badge_accounts(&today).unwrap_or_default();
+    let mut accounts = svc.db.badge_accounts(&today).unwrap_or_default();
+    // 与 tray_badge::reload 同一排序规则（panel.sort 三态）
+    let sort_mode = svc
+        .db
+        .get_setting(crate::services::SET_PANEL_SORT)
+        .unwrap_or_default();
+    crate::services::sort_by_value(&mut accounts, &sort_mode, |a| a.available.unwrap_or(0.0));
     // 活跃账号选取：变化最大者优先（>0.01 时写入 ACTIVE_KEY），否则读设置，兜底第一行
     let mut deltas: Vec<(String, f64)> = Vec::new();
     for a in &accounts {
@@ -247,18 +277,40 @@ pub fn panel_preview_data(
     ) = collect_bubble_data(svc);
     let bubble_theme_follow = svc
         .db
-        .get_setting("bubble.theme_follow")
+        .get_setting(crate::services::SET_BUBBLE_THEME_FOLLOW)
         .map(|v| v == "1")
         .unwrap_or(false);
     let theme_id = svc
         .db
         .get_setting("widget.theme")
         .unwrap_or_else(|| "deep".to_string());
-    let widget_updated = chrono::Local::now().format("%H:%M:%S").to_string();
+    // 更新时间读 widget_native 持久化的同一键，预览与实际完全一致
+    let widget_updated = svc
+        .db
+        .get_setting("widget.last_refresh")
+        .unwrap_or_else(|| "--:--:--".to_string());
+    let size = svc
+        .db
+        .get_setting(crate::services::SET_WIDGET_SIZE)
+        .unwrap_or_default();
+    let (widget_w, widget_h) =
+        crate::widget_native::logical_size_from(widget_rows.len(), widget_external.len(), &size);
+    let panel_sort = svc
+        .db
+        .get_setting(crate::services::SET_PANEL_SORT)
+        .unwrap_or_else(|| "custom".to_string());
+    // 与 widget_native 同一读法：widget.topmost "0" = 不置顶，缺省置顶
+    let widget_topmost = svc
+        .db
+        .get_setting("widget.topmost")
+        .map(|s| s != "0")
+        .unwrap_or(true);
     Ok(crate::models::ApiResponse::ok(PanelPreviewData {
         widget_rows,
         widget_external,
         widget_updated,
+        widget_w,
+        widget_h,
         bubble_rows,
         bubble_active_name,
         bubble_active_pct,
@@ -270,6 +322,8 @@ pub fn panel_preview_data(
         bubble_updated,
         bubble_theme_follow,
         theme_id,
+        panel_sort,
+        widget_topmost,
     }))
 }
 

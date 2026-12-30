@@ -7,11 +7,14 @@ import { pushToast, showError, useToasts, bumpCheckin, setUpdateState, updateAva
 import { useTheme } from "./stores/theme";
 import Illustration from "./components/Illustration.vue";
 import ConfirmHost from "./components/ConfirmHost.vue";
+import UpdateModal from "./components/UpdateModal.vue";
 
 const route = useRoute();
 const toasts = useToasts();
 // 应用并恢复主题（body[data-theme]）
 useTheme();
+/** 更新检查弹窗（侧栏版本号点击触发；关于页有独立实例） */
+const updater = ref<InstanceType<typeof UpdateModal> | null>(null);
 
 const navItems = [
   { path: "/", label: "仪表盘", icon: "◈" },
@@ -105,12 +108,18 @@ void invoke;
       <div class="sidebar-illus">
         <Illustration compact />
       </div>
-      <!-- 版本号：有更新时显示红点；仅展示，不跳转 -->
-      <div class="sidebar-footer" :title="updateAvailable ? `发现新版本 v${updateLatestVersion}` : appVersion">
+      <!-- 版本号：点击检查更新；有更新时右上角红点提示 -->
+      <div class="sidebar-footer">
         <span class="footer-title">多平台 AI 账号管理中心</span>
-        <span class="ver-chip" :class="{ 'has-update': updateAvailable }">
+        <button
+          class="ver-chip"
+          :class="{ 'has-update': updateAvailable }"
+          :disabled="updater?.checking"
+          :title="updateAvailable ? `发现新版本 v${updateLatestVersion}，点击查看` : `v${appVersion}，点击检查更新`"
+          @click="updater?.check()"
+        >
           {{ updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
-        </span>
+        </button>
       </div>
     </aside>
 
@@ -140,5 +149,7 @@ void invoke;
 
     <!-- 全局主题化确认/信息弹窗（替代原生 confirm/alert） -->
     <ConfirmHost />
+    <!-- 全局更新检查弹窗（侧栏版本号 / 关于页触发） -->
+    <UpdateModal ref="updater" />
   </div>
 </template>

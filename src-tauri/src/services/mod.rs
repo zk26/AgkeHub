@@ -44,6 +44,10 @@ pub const SET_BUBBLE_CONTENT: &str = "bubble.content";
 pub const SET_BUBBLE_TOPMOST: &str = "bubble.topmost";
 /// 余额气泡开关（"1" 开 / "0" 关）
 pub const SET_TRAY_BADGE: &str = "tray_badge.enabled";
+/// 余额气泡配色跟随应用主题（"1" 跟随 / "0" 独立）
+pub const SET_BUBBLE_THEME_FOLLOW: &str = "bubble.theme_follow";
+/// 面板账户行排序：custom（账户管理顺序，默认）/ balance_desc / balance_asc
+pub const SET_PANEL_SORT: &str = "panel.sort";
 /// 主页自动刷新间隔（秒，0 = 关闭）
 pub const SET_HOME_REFRESH_SECS: &str = "app.home_refresh_secs";
 /// 余额气泡积分刷新间隔（秒，60-3600，默认 300）
@@ -80,12 +84,14 @@ pub const SETTING_KEYS_ALLOWED: &[&str] = &[
     SET_BUBBLE_HEIGHT,
     SET_BUBBLE_CONTENT,
     SET_BUBBLE_TOPMOST,
+    SET_BUBBLE_THEME_FOLLOW,
     SET_TRAY_BADGE,
     SET_HOME_REFRESH_SECS,
     SET_BADGE_REFRESH_SECS,
     SET_WIDGET_REFRESH_SECS,
     SET_AUTO_WIDGET,
     SET_WIDGET_SIZE,
+    SET_PANEL_SORT,
 ];
 
 pub fn default_setting(key: &str) -> Option<&'static str> {
@@ -101,7 +107,26 @@ pub fn default_setting(key: &str) -> Option<&'static str> {
         SET_BUBBLE_HEIGHT => Some("42"),
         SET_BUBBLE_CONTENT => Some("balance_pct"),
         SET_BUBBLE_TOPMOST => Some("1"),
+        SET_PANEL_SORT => Some("custom"),
         _ => None,
+    }
+}
+
+/// 面板行排序（panel.sort）：custom=账户管理顺序（默认）/ asc=余额升序 / desc=余额降序。
+/// 稳定排序：余额相同（或缺失按 0）时保持原相对顺序。
+pub fn sort_by_value<T, F: Fn(&T) -> f64>(rows: &mut [T], mode: &str, key: F) {
+    match mode {
+        "asc" => rows.sort_by(|a, b| {
+            key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        "desc" => rows.sort_by(|a, b| {
+            key(b)
+                .partial_cmp(&key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        _ => {}
     }
 }
 

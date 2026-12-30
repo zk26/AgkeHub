@@ -511,6 +511,9 @@ export interface PanelPreviewData {
   widget_rows: PanelPreviewRow[];
   widget_external: PanelPreviewRow[];
   widget_updated: string;
+  /** 小插件窗口逻辑尺寸（96dpi），mock 按此建模 */
+  widget_w: number;
+  widget_h: number;
   bubble_rows: PanelPreviewRow[];
   bubble_active_name: string;
   bubble_active_pct: number;
@@ -522,6 +525,10 @@ export interface PanelPreviewData {
   bubble_updated: string;
   bubble_theme_follow: boolean;
   theme_id: string;
+  /** 面板排序模式：custom / asc / desc */
+  panel_sort: string;
+  /** 小插件是否置顶（按钮显示“取消置顶”/“置顶”） */
+  widget_topmost: boolean;
 }
 export const panelPreviewData = () => call<PanelPreviewData>("panel_preview_data");
 

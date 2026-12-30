@@ -162,6 +162,7 @@ struct BadgeState {
     row_rects: Vec<(String, RECT)>,
     btn_refresh: RECT,
     btn_detail: RECT,
+    btn_sort: RECT,
     busy: bool,
     /// 面板账号列表滚动偏移（行数）
     list_scroll: usize,
@@ -216,6 +217,13 @@ fn reload(st: &mut BadgeState) -> bool {
             checked: a.checked,
         });
     }
+    // 面板排序（panel.sort）：asc/desc 按余额数值，custom 保持账户管理顺序
+    let sort_mode = st
+        .svc
+        .db
+        .get_setting(crate::services::SET_PANEL_SORT)
+        .unwrap_or_default();
+    crate::services::sort_by_value(&mut rows, &sort_mode, |r| r.available.unwrap_or(0.0));
     // 变化最大者 → 活跃账号（>0.01 才算有变化）
     deltas.sort_by(|x, y| y.1.total_cmp(&x.1));
     if let Some((id, d)) = deltas.first() {
@@ -661,6 +669,7 @@ unsafe fn badge_thread(app: AppHandle, svc: Arc<crate::services::Services>) {
         row_rects: Vec::new(),
         btn_refresh: Default::default(),
         btn_detail: Default::default(),
+        btn_sort: Default::default(),
         busy: false,
         list_scroll: 0,
         text_override: None,
@@ -1087,6 +1096,27 @@ unsafe fn panel_wndproc_inner(
                 let _ = GetCursorPos(&mut pt);
                 let mut cp = pt;
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut cp);
+                // 排序切换（列表头右侧小图标）：默认 → 升序 → 降序，悬浮窗同步刷新
+                if cp.x >= st.btn_sort.left
+                    && cp.x <= st.btn_sort.right
+                    && cp.y >= st.btn_sort.top
+                    && cp.y <= st.btn_sort.bottom
+                {
+                    let cur = st
+                        .svc
+                        .db
+                        .get_setting(crate::services::SET_PANEL_SORT)
+                        .unwrap_or_default();
+                    let next = crate::widget_native::cycle_panel_sort(&cur);
+                    let _ = st
+                        .svc
+                        .db
+                        .set_setting(crate::services::SET_PANEL_SORT, next);
+                    reload(st);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    crate::widget_native::notify_widget_reload();
+                    return LRESULT(0);
+                }
                 // 命中账号行 → 切换活跃账号
                 for (id, r) in st.row_rects.iter() {
                     if cp.x >= r.left && cp.x <= r.right && cp.y >= r.top && cp.y <= r.bottom {
@@ -1537,6 +1567,29 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         bottom: lr.top + list_head,
     };
     text(hdc, &format!("账号列表（共 {} 个）", st.rows.len()), &mut hr, st.font_small, th.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // 排序切换小图标（列表头右侧）：▲ 升序 / ▼ 降序 / — 默认（panel.sort 三态循环）
+    {
+        let mode = st
+            .svc
+            .db
+            .get_setting(crate::services::SET_PANEL_SORT)
+            .unwrap_or_default();
+        let mut sort_r = RECT {
+            left: hr.right - scale(28, dpi),
+            top: hr.top,
+            right: hr.right,
+            bottom: hr.bottom,
+        };
+        st.btn_sort = sort_r;
+        text(
+            hdc,
+            crate::widget_native::sort_glyph(&mode),
+            &mut sort_r,
+            st.font_body,
+            th.accent,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
 
     st.row_rects.clear();
     let mut ry = lr.top + list_head;
