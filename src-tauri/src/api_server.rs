@@ -306,6 +306,7 @@ fn route(
                 enabled: true,
                 created_at: now.clone(),
                 updated_at: now,
+                avatar: None,
             };
             svc.db.insert_external_entry(&entry)?;
             if let Some(b) = body.get("initial_balance").and_then(|v| v.as_f64()) {

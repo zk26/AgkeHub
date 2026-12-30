@@ -3,7 +3,7 @@
 import { onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl as openExternal } from "@tauri-apps/plugin-opener";
-import { pushToast, setUpdateState, appVersion } from "../stores/ui";
+import { pushToast, setUpdateState, appVersion, updateDetails } from "../stores/ui";
 import { onUpdateProgress, updateDownloadAndInstall } from "../api";
 import Modal from "./Modal.vue";
 
@@ -42,6 +42,7 @@ function sourceLabel(s: string): string {
 }
 
 async function check() {
+  if (checking.value) return;
   checking.value = true;
   updateModal.value = false;
   updateInfo.value = null;
@@ -55,8 +56,19 @@ async function check() {
       asset_url: string | null;
     } }>("update_check");
     const d = res.data;
-    // 同步全局红点状态
-    setUpdateState(d.has_update ? d.latest_version : null);
+    // 同步全局红点状态（详情一并缓存，红点亮起时点击版本号直接开弹窗）
+    setUpdateState(
+      d.has_update ? d.latest_version : null,
+      d.has_update
+        ? {
+            latest_version: d.latest_version,
+            release_url: d.release_url,
+            release_notes: d.release_notes,
+            source: d.source,
+            asset_url: d.asset_url,
+          }
+        : null,
+    );
     if (d.has_update) {
       // 有更新直接弹窗展示
       updateInfo.value = {
@@ -75,6 +87,16 @@ async function check() {
     pushToast("error", `检查更新失败：${msg}`);
   } finally {
     checking.value = false;
+  }
+}
+
+/** 红点已亮（已检查到更新）：直接打开缓存的更新弹窗，不再重复请求 */
+function openKnown() {
+  if (updateDetails.value) {
+    updateInfo.value = { ...updateDetails.value };
+    updateModal.value = true;
+  } else {
+    void check();
   }
 }
 
@@ -104,7 +126,7 @@ async function openUrl(url: string) {
   }
 }
 
-defineExpose({ check, checking });
+defineExpose({ check, openKnown, checking });
 </script>
 
 <template>

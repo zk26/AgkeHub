@@ -505,6 +505,9 @@ pub struct ExternalEntry {
     pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// 头像（base64 data URL，可空；列表/悬浮组件展示，空则回退首字母色块）
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 /// 条目创建参数
@@ -522,6 +525,9 @@ pub struct ExternalEntryNew {
     /// 自定义平台的 OpenAI 兼容接口地址（存凭据库，不进 DB）
     #[serde(default)]
     pub base_url: Option<String>,
+    /// 头像（base64 data URL，可空）
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 /// 余额快照记录：source = api_query / manual_edit / transaction

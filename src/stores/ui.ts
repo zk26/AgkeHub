@@ -96,9 +96,18 @@ export function bumpCheckin() {
 // ============ 应用更新状态（启动静默检查 + 版本号红点） ============
 export const updateAvailable = ref(false);
 export const updateLatestVersion = ref("");
+/** 已检查到的更新详情（红点已亮时点击版本号直接开弹窗，不再重复请求） */
+export interface UpdateDetails {
+  latest_version: string;
+  release_url: string;
+  release_notes: string | null;
+  source: string;
+  asset_url: string | null;
+}
+export const updateDetails = ref<UpdateDetails | null>(null);
 
 /** 当前应用版本（从 tauri.conf.json 读取，避免硬编码过期） */
-export const appVersion = ref("2.0.13");
+export const appVersion = ref("2.0.14");
 
 export async function loadAppVersion() {
   try {
@@ -111,7 +120,12 @@ export async function loadAppVersion() {
 // 模块加载即读取真实版本号（侧栏/关于页共用，避免硬编码过期）
 void loadAppVersion();
 
-export function setUpdateState(latest: string | null) {
+export function setUpdateState(latest: string | null, details?: UpdateDetails | null) {
   updateLatestVersion.value = latest ?? "";
   updateAvailable.value = !!latest;
+  if (latest && details) {
+    updateDetails.value = details;
+  } else if (!latest) {
+    updateDetails.value = null;
+  }
 }

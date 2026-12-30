@@ -441,6 +441,7 @@ export const externalEntryUpdate = (input: {
   note?: string | null;
   enabled?: boolean | null;
   currency?: string | null;
+  avatar?: string | null;
 }) => call<ExternalEntry>("external_entry_update", input);
 
 export const externalEntryDelete = (entryId: string) =>

@@ -20,10 +20,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    Ellipse, EndPaint, InvalidateRect, SelectObject, SetBkMode, AlphaBlend, AC_SRC_OVER,
-    AC_SRC_ALPHA, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HDC, HFONT, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, Ellipse, EndPaint, InvalidateRect, SelectObject, SetBkMode, AlphaBlend,
+    AC_SRC_OVER, AC_SRC_ALPHA, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -1290,13 +1290,18 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
 unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     // paint 是高频路径（hover/定时器触发），不打日志避免诊断文件膨胀
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let pdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
     let th = themed(st);
     let dpi = st.dpi;
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
+    // 双缓冲：列表滚动/悬停高频重绘时先画进内存位图再一次性回写，否则背景图整页闪烁
+    let mem = CreateCompatibleDC(Some(pdc));
+    let mem_bmp = CreateCompatibleBitmap(pdc, w, h);
+    let old_bmp = SelectObject(mem, mem_bmp.into());
+    let hdc = mem;
     let pad = scale(16, dpi);
 
     // 整体底色（支持自定义背景图）
@@ -1527,10 +1532,12 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         let rr = RECT { left: card_left, top: cy, right: card_right, bottom: cy + card_h };
         // 半透明卡片真正透出背景（alpha >= 255 走快速 round_fill）
         crate::widget_native::round_fill_alpha(hdc, &rr, scale(10, dpi), badge_card_base(&th, st), th.border, st.card_alpha);
-        // 左侧小圆图标（accent 色块）
+        // 左侧小圆图标（accent 色块）——画刷必须选入 DC，否则用残留默认白刷画出白点
         let ic = scale(12, dpi);
         let brush = CreateSolidBrush(th.accent);
+        let dot_brush = SelectObject(hdc, brush.into());
         let _ = Ellipse(hdc, rr.left + scale(12, dpi), cy + scale(12, dpi), rr.left + scale(12, dpi) + ic, cy + scale(12, dpi) + ic);
+        SelectObject(hdc, dot_brush);
         let _ = DeleteObject(brush.into());
         // 标题 + 数值
         let mut t1 = RECT {
@@ -1626,10 +1633,12 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         if r.id == st.active_id {
             crate::widget_native::round_fill_alpha(hdc, &rr, scale(8, dpi), active_row_c, th.accent, st.card_alpha);
         }
-        // 状态点：活跃 = accent 实心，否则灰
+        // 状态点：活跃 = accent 实心，否则灰（画刷必须选入 DC，否则白刷）
         let dot = scale(6, dpi);
         let brush = CreateSolidBrush(if r.id == st.active_id { th.accent } else { dot_off_c });
+        let dot_brush = SelectObject(hdc, brush.into());
         let _ = Ellipse(hdc, rr.left + scale(8, dpi), ry + (row_h - dot) / 2, rr.left + scale(8, dpi) + dot, ry + (row_h - dot) / 2 + dot);
+        SelectObject(hdc, dot_brush);
         let _ = DeleteObject(brush.into());
         // logo + 名字
         if let Some(key) = logo_key(&r.platform_id) {
@@ -1725,6 +1734,10 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
 
     // 兜底：窗口比内容矮时裁剪提示（调试期用）
     let _ = (h, foot_h);
+    let _ = BitBlt(pdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    let _ = DeleteObject(mem_bmp.into());
+    let _ = DeleteDC(mem);
     EndPaint(hwnd, &ps);
 }
 

@@ -39,7 +39,8 @@ const px = computed(() => `${props.size ?? 34}px`);
   align-items: center;
   justify-content: center;
   flex: none;
-  border-radius: 9px;
+  /* 统一圆形头像：非圆形 logo（如 TRAE 方形图标）裁剪为圆 */
+  border-radius: 50%;
   background: #fff;
   box-shadow: var(--shadow-1);
   overflow: hidden;

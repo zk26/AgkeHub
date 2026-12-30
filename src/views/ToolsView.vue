@@ -233,6 +233,7 @@ async function saveEdit() {
       note: editing.value.note ?? "",
       enabled: editing.value.enabled,
       currency: editing.value.currency,
+      avatar: avatarDraft.value,
     });
     pushToast("success", "已保存");
     editing.value = null;
@@ -240,6 +241,58 @@ async function saveEdit() {
   } catch (err) {
     showError(err, "保存失败");
   }
+}
+
+// —— 头像（编辑弹窗内上传，前端压缩到 128px 圆形展示，原图 base64 存 DB） ——
+const avatarDraft = ref("");
+const avatarFileInput = ref<HTMLInputElement | null>(null);
+
+function openEdit(e: ExternalEntryView) {
+  editing.value = e;
+  avatarDraft.value = e.avatar ?? "";
+}
+
+async function onAvatarFile(ev: Event) {
+  const inp = ev.target as HTMLInputElement;
+  const f = inp.files?.[0];
+  inp.value = "";
+  if (!f) return;
+  try {
+    avatarDraft.value = await readImageAsAvatar(f);
+  } catch (err) {
+    showError(err, "头像处理失败");
+  }
+}
+
+/** 图片压缩到 128px 内切边（cover 居中），PNG data URL */
+function readImageAsAvatar(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const size = 128;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        reject(new Error("Canvas 不可用"));
+        return;
+      }
+      // cover 居中裁方
+      const s = Math.max(size / img.width, size / img.height);
+      const dw = img.width * s;
+      const dh = img.height * s;
+      ctx.drawImage(img, (size - dw) / 2, (size - dh) / 2, dw, dh);
+      resolve(canvas.toDataURL("image/png"));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("图片读取失败"));
+    };
+    img.src = url;
+  });
 }
 
 async function saveKey() {
@@ -406,8 +459,14 @@ onMounted(load);
       <tbody>
         <tr v-for="e in entries" :key="e.id">
           <td>
-            <div>{{ e.name }}</div>
-            <div class="muted">{{ e.note ?? "" }}</div>
+            <div class="entry-name-cell">
+              <img v-if="e.avatar" :src="e.avatar" class="entry-avatar" draggable="false" alt="" />
+              <span v-else class="entry-avatar entry-avatar-fallback">{{ e.name.charAt(0) }}</span>
+              <div>
+                <div>{{ e.name }}</div>
+                <div class="muted">{{ e.note ?? "" }}</div>
+              </div>
+            </div>
           </td>
           <td>
             <span :class="'badge ' + (e.kind === 'api' ? 'badge-ok' : 'badge-muted')">
@@ -434,7 +493,7 @@ onMounted(load);
               <button v-if="e.kind === 'api'" class="btn btn-sm" @click="keyEntry = e; keyValue = ''">
                 密钥
               </button>
-              <button class="btn btn-sm" @click="editing = e">编辑</button>
+              <button class="btn btn-sm" @click="openEdit(e)">编辑</button>
               <button class="btn btn-sm btn-danger" @click="doDelete(e)">删除</button>
             </div>
           </td>
@@ -607,6 +666,16 @@ onMounted(load);
 
   <!-- 编辑 -->
   <Modal v-if="editing" title="编辑条目" @close="editing = null">
+    <div class="field">
+      <label>头像（列表与悬浮组件展示）</label>
+      <div class="actions-row" style="align-items: center">
+        <img v-if="avatarDraft" :src="avatarDraft" class="entry-avatar" style="width: 48px; height: 48px" draggable="false" alt="" />
+        <span v-else class="entry-avatar entry-avatar-fallback" style="width: 48px; height: 48px">{{ editing.name.charAt(0) }}</span>
+        <button class="btn btn-sm" @click="avatarFileInput?.click()">选择图片…</button>
+        <button v-if="avatarDraft" class="btn btn-sm" @click="avatarDraft = ''">移除</button>
+        <input ref="avatarFileInput" type="file" accept="image/*" style="display: none" @change="onAvatarFile" />
+      </div>
+    </div>
     <div class="field">
       <label>名称</label>
       <input v-model="editing.name" class="input" />

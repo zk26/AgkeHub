@@ -114,9 +114,8 @@ void invoke;
         <button
           class="ver-chip"
           :class="{ 'has-update': updateAvailable }"
-          :disabled="updater?.checking"
           :title="updateAvailable ? `发现新版本 v${updateLatestVersion}，点击查看` : `v${appVersion}，点击检查更新`"
-          @click="updater?.check()"
+          @click="updateAvailable ? updater?.openKnown() : updater?.check()"
         >
           {{ updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
         </button>

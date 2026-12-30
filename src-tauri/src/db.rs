@@ -75,6 +75,11 @@ impl Db {
             conn.execute_batch(SCHEMA_V5)?;
             conn.pragma_update(None, "user_version", 5)?;
         }
+        if version < 6 {
+            // AI 工具余额条目头像
+            conn.execute_batch(SCHEMA_V6)?;
+            conn.pragma_update(None, "user_version", 6)?;
+        }
         Ok(())
     }
 
@@ -985,23 +990,24 @@ fn row_to_external_entry(r: &rusqlite::Row) -> rusqlite::Result<ExternalEntry> {
         enabled: r.get::<_, i64>(6)? != 0,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        avatar: r.get(9)?,
     })
 }
 
 impl Db {
     pub fn insert_external_entry(&self, e: &ExternalEntry) -> AgResult<()> {
         self.conn().execute(
-            "INSERT INTO external_entries (id, name, provider_id, kind, currency, note, enabled, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![e.id, e.name, e.provider_id, e.kind, e.currency, e.note, e.enabled, e.created_at, e.updated_at],
+            "INSERT INTO external_entries (id, name, provider_id, kind, currency, note, enabled, created_at, updated_at, avatar)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![e.id, e.name, e.provider_id, e.kind, e.currency, e.note, e.enabled, e.created_at, e.updated_at, e.avatar],
         )?;
         Ok(())
     }
 
     pub fn update_external_entry(&self, e: &ExternalEntry) -> AgResult<()> {
         self.conn().execute(
-            "UPDATE external_entries SET name=?1, currency=?2, note=?3, enabled=?4, updated_at=?5 WHERE id=?6",
-            params![e.name, e.currency, e.note, e.enabled, e.updated_at, e.id],
+            "UPDATE external_entries SET name=?1, currency=?2, note=?3, enabled=?4, updated_at=?5, avatar=?6 WHERE id=?7",
+            params![e.name, e.currency, e.note, e.enabled, e.updated_at, e.avatar, e.id],
         )?;
         Ok(())
     }
@@ -1009,7 +1015,7 @@ impl Db {
     pub fn external_entry_by_id(&self, id: &str) -> AgResult<Option<ExternalEntry>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, name, provider_id, kind, currency, note, enabled, created_at, updated_at
+            "SELECT id, name, provider_id, kind, currency, note, enabled, created_at, updated_at, avatar
              FROM external_entries WHERE id = ?1",
             params![id],
             |r| row_to_external_entry(r).map_err(Into::into),
@@ -1021,7 +1027,7 @@ impl Db {
     pub fn list_external_entries(&self) -> AgResult<Vec<ExternalEntry>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, provider_id, kind, currency, note, enabled, created_at, updated_at
+            "SELECT id, name, provider_id, kind, currency, note, enabled, created_at, updated_at, avatar
              FROM external_entries ORDER BY created_at",
         )?;
         let rows = stmt
@@ -1342,6 +1348,11 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+"#;
+
+/// V6：AI 工具余额条目头像（base64 data URL，列表与悬浮组件展示）
+const SCHEMA_V6: &str = r#"
+ALTER TABLE external_entries ADD COLUMN avatar TEXT;
 "#;
 
 const SCHEMA_V2: &str = r#"

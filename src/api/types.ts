@@ -224,6 +224,8 @@ export interface ExternalEntry {
   enabled: boolean;
   created_at: string;
   updated_at: string;
+  /** 头像（base64 data URL，可空） */
+  avatar?: string | null;
 }
 
 /** 条目 + 最新余额（扁平结构，对应 Rust #[serde(flatten)]） */
@@ -240,6 +242,8 @@ export interface ExternalEntryView {
   updated_at: string | null;
   balance: number | null;
   balance_source: string | null;
+  /** 头像（base64 data URL，可空） */
+  avatar?: string | null;
 }
 
 export interface ExternalBalanceRecord {

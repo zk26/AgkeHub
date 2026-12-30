@@ -144,6 +144,7 @@ pub async fn external_entry_add(
                 enabled: true,
                 created_at: now.clone(),
                 updated_at: now,
+                avatar: input.avatar.clone(),
             };
             svc.db.insert_external_entry(&entry)?;
             logger::log_event(
@@ -185,6 +186,7 @@ pub async fn external_entry_add(
             enabled: true,
             created_at: now.clone(),
             updated_at: now,
+            avatar: input.avatar.clone(),
         };
         svc.creds.save(&keyring_key(&entry.id), key)?;
         // 自定义平台：兼容接口地址同样存凭据库（不进 DB 明文）
@@ -243,6 +245,7 @@ pub async fn external_entry_add(
         enabled: true,
         created_at: now.clone(),
         updated_at: now,
+        avatar: input.avatar.clone(),
     };
     svc.db.insert_external_entry(&entry)?;
     Ok(ApiResponse::ok(ExternalEntryView {
@@ -287,6 +290,7 @@ pub async fn external_entry_update(
     note: Option<String>,
     enabled: Option<bool>,
     currency: Option<String>,
+    avatar: Option<String>,
 ) -> AgResult<ApiResponse<ExternalEntry>> {
     let svc = state.services.clone();
     let mut entry = svc
@@ -309,6 +313,16 @@ pub async fn external_entry_update(
     if let Some(c) = currency {
         if !c.trim().is_empty() && entry.kind == "manual" {
             entry.currency = c.trim().to_string();
+        }
+    }
+    if let Some(a) = avatar {
+        // 头像为 data URL，前端已压缩到 128px；超长直接拒绝防止 DB 膨胀
+        if a.is_empty() {
+            entry.avatar = None;
+        } else if a.starts_with("data:image/") && a.len() <= 400_000 {
+            entry.avatar = Some(a);
+        } else {
+            return Err(AgError::validation("头像格式或大小不符（需 data:image/ 且不超过约 300KB）"));
         }
     }
     entry.updated_at = now_rfc3339();

@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { openUrl as openExternal } from "@tauri-apps/plugin-opener";
-import { pushToast, updateAvailable, appVersion } from "../stores/ui";
+import { pushToast, updateAvailable, updateLatestVersion, appVersion } from "../stores/ui";
 import UpdateModal from "../components/UpdateModal.vue";
 import sponsorQr from "../assets/sponsor-qr.jpg";
 import stickerFuture from "../assets/art/sticker-future.png";
 import stickerWidget from "../assets/art/sticker-widget-girl.jpg";
 
-const APP_VERSION = appVersion;
 const AUTHOR = "ikee002";
 const HOMEPAGE = "https://ikee002.top";
 const REPO = "zk26/AgkeHub";
@@ -47,14 +46,15 @@ async function copySponsor() {
     </div>
     <div style="margin-left: auto; display: flex; align-items: center; gap: 10px">
       <div class="actions-row" style="flex-direction: column; align-items: flex-end; gap: 4px">
-        <!-- 点击版本号检查更新（结果走吐司 / 弹窗）；有更新时红点提示 -->
+        <!-- 与侧栏版本号同规则：已检查到更新时显示新版本号（红点），点击直接开弹窗不再重复检查 -->
         <button
           class="version-chip"
           :class="{ 'has-update': updateAvailable }"
           :disabled="updater?.checking"
-          @click="updater?.check()"
+          :title="updateAvailable ? `发现新版本 v${updateLatestVersion}，点击查看` : `v${appVersion}，点击检查更新`"
+          @click="updateAvailable ? updater?.openKnown() : updater?.check()"
         >
-          {{ updater?.checking ? "检查中…" : `v${APP_VERSION}` }}
+          {{ updateAvailable ? `v${updateLatestVersion}` : updater?.checking ? "检查中…" : `v${appVersion}` }}
           <span v-if="updateAvailable" class="red-dot" />
         </button>
         <span class="muted" style="font-size: 11px">点击版本号检查更新</span>

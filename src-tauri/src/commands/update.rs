@@ -108,8 +108,17 @@ async fn fetch_latest(svc: &Services, url: &str) -> AgResult<GhRelease> {
         .map_err(|e| AgError::internal(format!("解析 Release 信息失败：{e}")))
 }
 
+/// 该 Release 是否带可用的安装包资产（任一 *setup.exe）
+fn has_installer_asset(rel: &GhRelease) -> bool {
+    rel.assets
+        .iter()
+        .any(|a| a.name.as_deref().map(|n| n.contains("setup.exe")).unwrap_or(false))
+}
+
 /// 并发探测所有更新源（GitHub 官方 / ghfast 代理 / gh-proxy 代理 / Gitee 镜像），
-/// 按优先级取首个成功源：Gitee（国内下载最快）> GitHub 官方 > 代理镜像。
+/// 按优先级取首个「Release 存在且带安装包资产」的源：Gitee（国内下载最快）> GitHub 官方 > 代理镜像。
+/// 源返回了 Release 但没有对应安装包文件（如镜像同步未完成）→ 跳过换下一个源；
+/// 所有源都没资产时退回首个可访问源（仅提示前往下载页）。
 async fn race_latest(
     svc: &std::sync::Arc<Services>,
 ) -> AgResult<(GhRelease, &'static str)> {
@@ -127,10 +136,20 @@ async fn race_latest(
             results.push((name, r));
         }
     }
+    let mut fallback: Option<(GhRelease, &'static str)> = None;
     for prefer in ["gitee", "github", "ghfast", "ghproxy"] {
         if let Some((_, Ok(rel))) = results.iter().find(|(n, _)| *n == prefer) {
-            return Ok((rel.clone(), prefer));
+            if fallback.is_none() {
+                fallback = Some((rel.clone(), prefer));
+            }
+            // 优先选带安装包资产的源；资产缺失（镜像同步滞后）自动换源
+            if has_installer_asset(rel) {
+                return Ok((rel.clone(), prefer));
+            }
         }
+    }
+    if let Some((rel, name)) = fallback {
+        return Ok((rel, name));
     }
     Err(AgError::internal(
         "检查更新失败：GitHub、代理与 Gitee 镜像均无法访问（或各源均无 Release），请检查网络后重试",

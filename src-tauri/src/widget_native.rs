@@ -24,12 +24,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, FrameRect, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromRect, ReleaseDC,
-    RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, AlphaBlend, AC_SRC_OVER,
+    FillRect, FrameRect, GetDC, GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromRect,
+    ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, AlphaBlend, AC_SRC_OVER,
     AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BI_RGB, DIB_RGB_COLORS, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT, Ellipse,
-    FW_BOLD, FW_NORMAL, HDC, HFONT, HPEN, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    FW_BOLD, FW_NORMAL, HDC, HFONT, HPEN, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -811,6 +811,16 @@ pub(crate) fn format_num(v: f64, unit: &str) -> String {
 
 /// PNG 字节流 → 32bpp 预乘 BGRA DIB（背景图/平台 logo 用，支持任意尺寸）
 pub(crate) fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
+    decode_png(bytes, false)
+}
+
+/// 平台 logo 解码：统一裁剪为圆形（用户要求所有头像都是圆形，不圆的裁圆），
+/// 浅色 logo（如 qoder 白底）自动加深灰细描边，避免浅色背景上完全隐形
+fn decode_logo_png(bytes: &[u8]) -> Option<LogoBitmap> {
+    decode_png(bytes, true)
+}
+
+fn decode_png(bytes: &[u8], circular: bool) -> Option<LogoBitmap> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -840,6 +850,61 @@ pub(crate) fn decode_bg_png(bytes: &[u8]) -> Option<LogoBitmap> {
             }
         }
         _ => return None,
+    }
+    if circular {
+        // 椭圆外裁透明（w==h 时即正圆）；源图透明角落一并清掉
+        let cx = (w as f64 - 1.0) / 2.0;
+        let cy = (h as f64 - 1.0) / 2.0;
+        let rx = (w as f64) / 2.0;
+        let ry = (h as f64) / 2.0;
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64 - cx) / rx;
+                let dy = (y as f64 - cy) / ry;
+                if dx * dx + dy * dy > 1.0 {
+                    let i = ((y * w + x) * 4 + 3) as usize;
+                    bgra[i] = 0;
+                }
+            }
+        }
+        // 采样四条边中点平均亮度：浅色 logo 加深灰描边（白底 logo 在浅背景上否则不可见）
+        let mid_x = (w / 2) as usize;
+        let mid_y = (h / 2) as usize;
+        let edge = |x: usize, y: usize| -> Option<u32> {
+            let i = (y * w as usize + x) * 4;
+            if bgra[i + 3] == 0 {
+                return None;
+            }
+            Some((bgra[i] as u32 + bgra[i + 1] as u32 + bgra[i + 2] as u32) / 3)
+        };
+        let samples = [
+            edge(mid_x, 2),
+            edge(mid_x, h as usize - 3),
+            edge(2, mid_y),
+            edge(w as usize - 3, mid_y),
+        ];
+        let light: Vec<u32> = samples.into_iter().flatten().collect();
+        if !light.is_empty() {
+            let avg = light.iter().sum::<u32>() / light.len() as u32;
+            if avg > 200 {
+                // 内圈半径 0.94 起 3px（源图尺度）描边，深灰不透明（BGRA 已预乘）
+                let inner = 0.94_f64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let dx = (x as f64 - cx) / rx;
+                        let dy = (y as f64 - cy) / ry;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= 1.0 && d2 >= inner * inner {
+                            let i = ((y * w + x) * 4) as usize;
+                            bgra[i] = 105;
+                            bgra[i + 1] = 105;
+                            bgra[i + 2] = 105;
+                            bgra[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
     }
     unsafe {
         let hdc_screen = GetDC(None);
@@ -874,7 +939,7 @@ pub(crate) fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
             ("qoder", include_bytes!("../assets/logo_qoder.png").as_slice()),
         ];
         for (k, bytes) in entries {
-            if let Some(bmp) = decode_bg_png(bytes) {
+            if let Some(bmp) = decode_logo_png(bytes) {
                 m.insert((*k).to_string(), bmp);
             }
         }
@@ -1918,7 +1983,6 @@ pub(crate) unsafe fn round_fill_alpha(
     }
     let rad = radius.max(1);
     let (fr, fg, fb) = (fill_c.0 & 0xFF, (fill_c.0 >> 8) & 0xFF, (fill_c.0 >> 16) & 0xFF);
-    let (br, bg, bb) = (border_c.0 & 0xFF, (border_c.0 >> 8) & 0xFF, (border_c.0 >> 16) & 0xFF);
     // 圆角矩形包含测试：核心矩形恒真，四角到圆心距离判断
     let in_rr = |x: i32, y: i32, rad: i32| -> bool {
         let cx = if x < rad { rad } else if x >= w - rad { w - rad - 1 } else { x };
@@ -1933,20 +1997,15 @@ pub(crate) unsafe fn round_fill_alpha(
             if !in_rr(x, y, rad) {
                 continue;
             }
-            // 内缩 1px 内为填充，环带为边框（边框不透明，保持与原生观感一致）
-            let (cr, cg, cb, ca) = if !in_rr(x, y, (rad - 1).max(1)) {
-                (br, bg, bb, 255)
-            } else {
-                // AC_SRC_ALPHA 要求预乘 BGRA：颜色按 alpha 预乘，否则低透明度卡片
-                // 实际渲染成「颜色 + (1-alpha)×背景」趋近实色，透不出背景
-                let a = alpha as u32;
-                (
-                    (fr * a / 255) as u32,
-                    (fg * a / 255) as u32,
-                    (fb * a / 255) as u32,
-                    alpha,
-                )
-            };
+            // 整体为填充（半透明预乘）；描边统一在 AlphaBlend 后用 GDI 画笔重描，
+            // 之前在 DIB 里画 1px 环带在实际渲染中过细易被背景吃掉，与预览不一致
+            let a = alpha as u32;
+            let (cr, cg, cb, ca) = (
+                (fr * a / 255) as u32,
+                (fg * a / 255) as u32,
+                (fb * a / 255) as u32,
+                alpha,
+            );
             let i = ((y * w + x) * 4) as usize;
             px[i] = cb as u8;
             px[i + 1] = cg as u8;
@@ -1983,6 +2042,15 @@ pub(crate) unsafe fn round_fill_alpha(
     SelectObject(dc, old);
     let _ = DeleteDC(dc);
     let _ = DeleteObject(hbmp.into());
+    // 描边：GDI 画笔 1px 重描（NULL_BRUSH 只画边不填底），保证与预览一致清晰可见
+    let pen = CreatePen(PS_SOLID, 1, border_c);
+    let old_pen = SelectObject(hdc, pen.into());
+    let null_brush = GetStockObject(NULL_BRUSH);
+    let old_brush = SelectObject(hdc, null_brush);
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(pen.into());
 }
 
 /// 卡片填充基色（不预混，供 round_fill_alpha 用）：自定义颜色，默认主题面板色

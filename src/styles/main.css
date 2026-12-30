@@ -193,7 +193,8 @@ body {
 }
 
 .ver-chip:disabled {
-  opacity: 0.6;
+  /* 检查中保持正常显示（不灰掉），仅暂时不可点击 */
+  opacity: 1;
   cursor: default;
 }
 
@@ -240,6 +241,33 @@ body {
 @keyframes ver-dot-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
+}
+
+/* AI 工具余额条目头像（列表名称列，圆形） */
+.entry-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.entry-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  background: #fff;
+  box-shadow: var(--shadow-1, 0 1px 4px rgba(0, 0, 0, 0.12));
+}
+
+.entry-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  color: var(--accent, #6366f1);
+  user-select: none;
 }
 
 .main-area {
