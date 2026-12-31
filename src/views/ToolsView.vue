@@ -30,6 +30,20 @@ import { fmtNum, fmtTime } from "../utils/status";
 import { appConfirm, pushToast, showError } from "../stores/ui";
 import Modal from "../components/Modal.vue";
 import EmptyState from "../components/EmptyState.vue";
+import iconDeepseek from "../assets/providers/deepseek.png";
+import iconMoonshot from "../assets/providers/moonshot.png";
+import iconSiliconflow from "../assets/providers/siliconflow.png";
+import iconZhipu from "../assets/providers/zhipu.png";
+import iconDoubao from "../assets/providers/doubao.png";
+
+// 已内置官方图标的 provider；openai/mimo 暂缺，回退首字母色块
+const providerIcons: Record<string, string> = {
+  deepseek: iconDeepseek,
+  moonshot: iconMoonshot,
+  siliconflow: iconSiliconflow,
+  zhipu: iconZhipu,
+  doubao: iconDoubao,
+};
 
 const entries = ref<ExternalEntryView[]>([]);
 const providers = ref<ExternalProvider[]>([]);
@@ -461,6 +475,7 @@ onMounted(load);
           <td>
             <div class="entry-name-cell">
               <img v-if="e.avatar" :src="e.avatar" class="entry-avatar" draggable="false" alt="" />
+              <img v-else-if="providerIcons[e.provider_id ?? '']" :src="providerIcons[e.provider_id ?? '']" class="entry-avatar" draggable="false" alt="" />
               <span v-else class="entry-avatar entry-avatar-fallback">{{ e.name.charAt(0) }}</span>
               <div>
                 <div>{{ e.name }}</div>

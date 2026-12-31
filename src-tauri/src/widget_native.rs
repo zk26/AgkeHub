@@ -744,7 +744,7 @@ fn reload(st: &mut WidgetState) -> bool {
         for (e, bal, _at) in entries {
             if e.enabled {
                 let b = bal.unwrap_or(0.0);
-                external.push((b, (e.name, format_num(b, &e.currency), String::new())));
+                external.push((b, (e.name, format_num(b, &e.currency), e.provider_id.clone().unwrap_or_default())));
             }
         }
     }
@@ -821,7 +821,10 @@ fn decode_logo_png(bytes: &[u8]) -> Option<LogoBitmap> {
 }
 
 fn decode_png(bytes: &[u8], circular: bool) -> Option<LogoBitmap> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // normalize_to_color8：调色板(indexed)→RGB、灰度→GRAY8、tRNS→alpha
+    // （qoder 官方 logo 是 ColorType 3 调色板 PNG，此前不支持导致解码失败、logo 画不出来）
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
@@ -937,6 +940,12 @@ pub(crate) fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
             ("trae", include_bytes!("../assets/logo_trae.png").as_slice()),
             ("codebuddy", include_bytes!("../assets/logo_codebuddy.png").as_slice()),
             ("qoder", include_bytes!("../assets/logo_qoder.png").as_slice()),
+            // AI 工具余额官方图标（openai/mimo 暂缺，前端用字母回退）
+            ("p_deepseek", include_bytes!("../assets/logo_p_deepseek.png").as_slice()),
+            ("p_moonshot", include_bytes!("../assets/logo_p_moonshot.png").as_slice()),
+            ("p_siliconflow", include_bytes!("../assets/logo_p_siliconflow.png").as_slice()),
+            ("p_zhipu", include_bytes!("../assets/logo_p_zhipu.png").as_slice()),
+            ("p_doubao", include_bytes!("../assets/logo_p_doubao.png").as_slice()),
         ];
         for (k, bytes) in entries {
             if let Some(bmp) = decode_logo_png(bytes) {
@@ -953,6 +962,12 @@ pub(crate) fn logo_key(platform_id: &str) -> Option<&'static str> {
         "trae" | "trae_enterprise" => Some("trae"),
         "workbuddy" => Some("codebuddy"),
         "qoder" => Some("qoder"),
+        // AI 工具余额条目（provider_id）
+        "deepseek" => Some("p_deepseek"),
+        "moonshot" => Some("p_moonshot"),
+        "siliconflow" => Some("p_siliconflow"),
+        "zhipu" => Some("p_zhipu"),
+        "doubao" => Some("p_doubao"),
         _ => None,
     }
 }

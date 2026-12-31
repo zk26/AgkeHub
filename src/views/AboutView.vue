@@ -54,7 +54,7 @@ async function copySponsor() {
           :title="updateAvailable ? `发现新版本 v${updateLatestVersion}，点击查看` : `v${appVersion}，点击检查更新`"
           @click="updateAvailable ? updater?.openKnown() : updater?.check()"
         >
-          {{ updateAvailable ? `v${updateLatestVersion}` : updater?.checking ? "检查中…" : `v${appVersion}` }}
+          {{ updateAvailable ? `v${updateLatestVersion}` : updater?.checking ? "查询中…" : `v${appVersion}` }}
           <span v-if="updateAvailable" class="red-dot" />
         </button>
         <span class="muted" style="font-size: 11px">点击版本号检查更新</span>

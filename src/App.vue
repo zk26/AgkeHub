@@ -117,7 +117,7 @@ void invoke;
           :title="updateAvailable ? `发现新版本 v${updateLatestVersion}，点击查看` : `v${appVersion}，点击检查更新`"
           @click="updateAvailable ? updater?.openKnown() : updater?.check()"
         >
-          {{ updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
+          {{ updater?.checking ? "查询中…" : updateAvailable ? `v${updateLatestVersion}` : `v${appVersion}` }}
         </button>
       </div>
     </aside>
