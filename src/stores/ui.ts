@@ -107,7 +107,7 @@ export interface UpdateDetails {
 export const updateDetails = ref<UpdateDetails | null>(null);
 
 /** 当前应用版本（从 tauri.conf.json 读取，避免硬编码过期） */
-export const appVersion = ref("2.0.15");
+export const appVersion = ref("2.0.16");
 
 export async function loadAppVersion() {
   try {

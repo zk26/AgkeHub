@@ -35,14 +35,18 @@ import iconMoonshot from "../assets/providers/moonshot.png";
 import iconSiliconflow from "../assets/providers/siliconflow.png";
 import iconZhipu from "../assets/providers/zhipu.png";
 import iconDoubao from "../assets/providers/doubao.png";
+import iconOpenai from "../assets/providers/openai.png";
+import iconMimo from "../assets/providers/mimo.png";
 
-// 已内置官方图标的 provider；openai/mimo 暂缺，回退首字母色块
+// 内置官方图标的 provider；手动「其他」条目回退首字母色块
 const providerIcons: Record<string, string> = {
   deepseek: iconDeepseek,
   moonshot: iconMoonshot,
   siliconflow: iconSiliconflow,
   zhipu: iconZhipu,
   doubao: iconDoubao,
+  openai: iconOpenai,
+  mimo: iconMimo,
 };
 
 const entries = ref<ExternalEntryView[]>([]);

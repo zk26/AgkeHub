@@ -940,12 +940,14 @@ pub(crate) fn platform_logos() -> &'static HashMap<String, LogoBitmap> {
             ("trae", include_bytes!("../assets/logo_trae.png").as_slice()),
             ("codebuddy", include_bytes!("../assets/logo_codebuddy.png").as_slice()),
             ("qoder", include_bytes!("../assets/logo_qoder.png").as_slice()),
-            // AI 工具余额官方图标（openai/mimo 暂缺，前端用字母回退）
+            // AI 工具余额官方图标
             ("p_deepseek", include_bytes!("../assets/logo_p_deepseek.png").as_slice()),
             ("p_moonshot", include_bytes!("../assets/logo_p_moonshot.png").as_slice()),
             ("p_siliconflow", include_bytes!("../assets/logo_p_siliconflow.png").as_slice()),
             ("p_zhipu", include_bytes!("../assets/logo_p_zhipu.png").as_slice()),
             ("p_doubao", include_bytes!("../assets/logo_p_doubao.png").as_slice()),
+            ("p_openai", include_bytes!("../assets/logo_p_openai.png").as_slice()),
+            ("p_mimo", include_bytes!("../assets/logo_p_mimo.png").as_slice()),
         ];
         for (k, bytes) in entries {
             if let Some(bmp) = decode_logo_png(bytes) {
@@ -968,6 +970,8 @@ pub(crate) fn logo_key(platform_id: &str) -> Option<&'static str> {
         "siliconflow" => Some("p_siliconflow"),
         "zhipu" => Some("p_zhipu"),
         "doubao" => Some("p_doubao"),
+        "openai" => Some("p_openai"),
+        "mimo" => Some("p_mimo"),
         _ => None,
     }
 }
