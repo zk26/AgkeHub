@@ -29,6 +29,21 @@ use tauri::{
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 清理 TEMP 里软件内更新残留的安装包（agkehub-*-setup.exe）。
+/// 文件被正在运行的安装向导占用时删除失败直接忽略（下次启动再清）。
+fn cleanup_stale_installers() {
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&temp) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("agkehub-") && name.ends_with("-setup.exe") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         // 单实例保护：重复启动时唤起已有实例，避免 WebView2 数据目录与数据库被并发占用
@@ -121,6 +136,9 @@ pub fn run() {
             // 自动签到后台循环：启动补签 + 每 30 分钟检查一轮（可在设置中关闭）
             commands::checkin::spawn_auto_checkin_loop(services.clone(), registry.clone());
             commands::schedule::spawn_scheduler_loop(services.clone(), registry.clone());
+
+            // 清理 TEMP 里残留的旧安装包（软件内更新装完不会自动删，累积占空间）
+            cleanup_stale_installers();
 
             // 系统托盘
             let svc_for_tray = services.clone();
