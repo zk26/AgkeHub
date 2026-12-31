@@ -1291,39 +1291,13 @@ unsafe fn paint_badge(hwnd: HWND, st: &mut BadgeState) {
         }
         None => "暂无数据".to_string(),
     };
-    // 胶囊数字：背景图存在时用主色互补色（对比不足自动加深/提亮），否则跟随字体颜色
-    let label_c = match st.dominant {
-        Some(c) => contrast_text(c),
-        None => th.text,
-    };
-    text(hdc, &label, &mut (tr.clone()), st.font_body, label_c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    // 胶囊数字与正文一致：跟随字体颜色设置
+    text(hdc, &label, &mut (tr.clone()), st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     EndPaint(hwnd, &ps);
 }
 
 // ============ 面板绘制（图三排版） ============
-
-/// 数字用色：取背景主色的互补色；互补色与主色亮度差不足（<90）时改用近黑/近白里
-/// 对比更强的那个；其余情况把互补色再加深/提亮一档，进一步拉开明度差（用户要求）
-fn contrast_text(bg: COLORREF) -> COLORREF {
-    let (r, g, b) = (bg.0 & 0xFF, (bg.0 >> 8) & 0xFF, (bg.0 >> 16) & 0xFF);
-    let lum = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
-    let (cr, cg, cb) = (255 - r, 255 - g, 255 - b);
-    let comp_lum = (cr as u32 * 299 + cg as u32 * 587 + cb as u32 * 114) / 1000;
-    if comp_lum.abs_diff(lum) < 90 {
-        if lum >= 128 {
-            COLORREF(0x1A1A1A)
-        } else {
-            COLORREF(0xFAFAFA)
-        }
-    } else {
-        // 背景偏亮 → 互补色偏暗，再压深 25%；背景偏暗 → 互补色偏亮，再提亮 50%
-        let adj = |c: u32| -> u32 {
-            if comp_lum >= 128 { c * 3 / 4 } else { c + (255 - c) / 2 }
-        };
-        COLORREF(adj(cr) | adj(cg) << 8 | adj(cb) << 16)
-    }
-}
 
 /// 统计背景图出现最多的颜色（4bit/通道量化直方图，取最大桶均值）——百分比徽章底色用
 unsafe fn dominant_bg_color(hdc: HDC, bmp: &crate::widget_native::LogoBitmap) -> Option<COLORREF> {
@@ -1394,11 +1368,6 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
     let th = themed(st);
     let dpi = st.dpi;
-    // 数字（余额/百分比）用色：背景图存在时取主色互补色，保证在任意背景上都清晰
-    let num_c = match st.dominant {
-        Some(c) => contrast_text(c),
-        None => th.text,
-    };
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
     // 双缓冲：列表滚动/悬停高频重绘时先画进内存位图再一次性回写，否则背景图整页闪烁
@@ -1572,8 +1541,9 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
     let badge_w = scale(52, dpi);
     let badge_h = scale(22, dpi);
     // 背景图主色已在 reload_appearance 算好；无背景图则用面板色
+    // 徽章底色取背景主色（与背景形成整体），文字跟随字体颜色设置
     let (pill_bg, pill_text) = match st.dominant {
-        Some(c) => (c, contrast_text(c)),
+        Some(c) => (c, th.text),
         None => (th.panel, th.text),
     };
     let br = RECT {
@@ -1662,14 +1632,14 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
             right: rr.right - scale(50, dpi),
             bottom: cy + scale(44, dpi),
         };
-        text(hdc, &val_s, &mut t2, st.font_title, num_c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &val_s, &mut t2, st.font_title, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         // 右上百分比
         let mut t3 = rr;
         t3.left = t3.right - scale(52, dpi);
         t3.top = cy + scale(8, dpi);
         t3.bottom = cy + scale(26, dpi);
         // 数字（百分比/余额）跟随字体颜色设置变化，仅条形填充保留主题强调色
-        text(hdc, &format!("{}%", bar_pct), &mut t3, st.font_small, num_c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &format!("{}%", bar_pct), &mut t3, st.font_small, th.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         // 底部进度条
         let bar_r = RECT {
             left: rr.left + scale(32, dpi),
@@ -1778,7 +1748,7 @@ unsafe fn paint_panel(hwnd: HWND, st: &mut BadgeState) {
         text(hdc, &r.name, &mut nr, st.font_body, th.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let mut vr = rr;
         vr.left = vr.right - scale(84, dpi);
-        text(hdc, &balance_text(r), &mut vr, st.font_body, num_c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &balance_text(r), &mut vr, st.font_body, th.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         st.row_rects.push((r.id.clone(), rr));
         ry += row_h + scale(2, dpi);
     }
