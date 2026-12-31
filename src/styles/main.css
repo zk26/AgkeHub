@@ -186,6 +186,9 @@ body {
   color: inherit;
   cursor: pointer;
   line-height: 1.5;
+  /* 「查询中…」等状态文案保持单行，不被侧栏宽度挤成两行 */
+  white-space: nowrap;
+  flex: none;
 }
 
 .ver-chip:hover:not(:disabled) {
